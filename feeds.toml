@@ -1,0 +1,81 @@
+# Common drivers and pinned Apple sources come from UniXNU/feeds.toml.
+
+[[source]]
+name = "sm8150"
+kind = "soc"
+git = "https://github.com/zzweiqing/UniXNU-sm8150-common"
+# Public SoC repository commit (bump on review).
+commit = "f363dcda920101a99e440ce3e8b68849122a3c0a"
+
+# Component pins reproducing the proven nabu build (submodule gitlinks of
+# UniXNU/UniXNU 245aca1a and vendored PROVENANCE records). Upstream renamed the
+# Native* repositories; the pinned commits predate the renames.
+
+[[source]]
+name = "ArmCpu"
+kind = "driver"
+git = "https://github.com/UniXNU/ArmCpu.git"
+commit = "1951cc8444b340d7d8879e9418220cf29eb711d7"
+
+[[source]]
+name = "ArmDTPlatform"
+kind = "driver"
+git = "https://github.com/UniXNU/ArmDTPlatform.git"
+commit = "0d544705c2e89725caabc0542bb96bc8febd8c70"
+
+[[source]]
+name = "DarwinBoot"
+kind = "driver"
+git = "https://github.com/UniXNU/DarwinBoot.git"
+commit = "d099354d0eab34df5088ca1ba89c9c88bc3260bb"
+
+[[source]]
+name = "ShengUfs"
+kind = "driver"
+git = "https://github.com/UniXNU/ShengUfs.git"
+commit = "31f953f472bc6c06a0483585583283a7fb3ff2ce"
+
+[[source]]
+name = "RamBlock"
+kind = "driver"
+git = "https://github.com/UniXNU/RamBlock.git"
+commit = "847e7207056bd9d2b93543b43cc272fdf6ebf57d"
+
+[[source]]
+name = "VirtioMmioBlock"
+kind = "driver"
+git = "https://github.com/UniXNU/VirtioMmioBlock.git"
+commit = "4e1013eb8c45077b57f8d38d61b389fe899ea1c3"
+
+[[source]]
+name = "GopFramebuffer"
+kind = "driver"
+git = "https://github.com/UniXNU/GopFramebuffer.git"
+commit = "46de784793bef981aa94b00751e13c836bb9811a"
+
+[[source]]
+name = "AppleKeyStoreState"
+kind = "driver"
+git = "https://github.com/UniXNU/AppleKeyStoreState.git"
+commit = "f08daaacce161c5eb462c5fc29fc3aded248e1a9"
+
+[[source]]
+name = "SoftwareAES"
+kind = "driver"
+git = "https://github.com/UniXNU/SoftwareAES.git"
+commit = "f0a748968973a1eb865d431e358cf1be902dbb11"
+
+[[source]]
+name = "XnuPrelink"
+kind = "kit"
+git = "https://github.com/UniXNU/XnuPrelink.git"
+commit = "2b6ffb50117eee820b98aca9bd51b5c7dfb2970e"
+
+[[source]]
+name = "VerifiedRoot"
+kind = "kit"
+git = "https://github.com/UniXNU/VerifiedRoot.git"
+commit = "974f043d0c71ba2e60331483a41c6c6d35274ee3"
+
+# Vendor firmware and IPSW inputs are fetched at build time into .cache/ per
+# proprietary-files.txt and are never committed.

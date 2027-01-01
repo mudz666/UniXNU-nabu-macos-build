@@ -1,0 +1,10 @@
+nabu-arm82-sw-pac.patch
+nabu-macos27-hook-stubs.patch
+nabu-kernel-stack-shift.patch
+nabu-ramoops-console.patch
+nabu-source-storage-runtime.patch
+nabu-4k-user-t0sz-47bit.patch
+nabu-darwin26-userspace-4k.patch
+nabu-arm64e-iokit-vtable-cmp.patch
+nabu-quiet-unnest.patch
+nabu-builtin-bootargs.patch

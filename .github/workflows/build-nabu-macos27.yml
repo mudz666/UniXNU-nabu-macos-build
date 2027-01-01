@@ -1,0 +1,336 @@
+name: Build Nabu macOS 27.3 (8GB/256GB)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS 26 runner label (use macos-26-intel if macos-26 queue is busy)
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+        default: macos-26
+      xcode:
+        description: Xcode version on macOS 26 runner
+        required: true
+        default: "26.6"
+      unixnu_repo:
+        description: UniXNU repository
+        required: true
+        default: bmbmm-114514/UniXNU
+      unixnu_ref:
+        description: Pinned UniXNU commit
+        required: true
+        default: 57e9a774ebf29fe4c57be36959ac9d8af4306e96
+      build_gpu_addon:
+        description: Build NativeAdrenoMetal.bundle (4K macOS 27) first
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  RUSTUP_NO_UPDATE_CHECK: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  adreno-metal:
+    if: ${{ inputs.build_gpu_addon }}
+    name: Build NativeAdrenoMetal (4K macOS 27)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      UNIXNU_DIR: ${{ github.workspace }}/unixnu
+      DEVICE_DIR: ${{ github.workspace }}/device
+      RUST_TOOLCHAIN: "1.98.0"
+      PAGESIZE: "4096"
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU (pinned commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ inputs.unixnu_repo }}
+          ref: ${{ inputs.unixnu_ref }}
+          path: unixnu
+          persist-credentials: false
+
+      - name: Initialize required UniXNU submodules
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          git submodule update --init --depth 1 \
+            drivers/Adreno740 \
+            drivers/AdrenoMetal \
+            drivers/GopFramebuffer \
+            kits/AdrenoPM4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          TOOLS_BIN="$RUNNER_TEMP/tools-bin"
+          mkdir -p "$TOOLS_BIN" "$UNIXNU_DIR/.cache"
+          echo "$TOOLS_BIN" >> "$GITHUB_PATH"
+          export PATH="$TOOLS_BIN:$PATH"
+
+          python3 -m venv "$UNIXNU_DIR/.cache/mesa-venv"
+          "$UNIXNU_DIR/.cache/mesa-venv/bin/pip" install --quiet --upgrade pip
+          "$UNIXNU_DIR/.cache/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging ninja
+          ln -sf "$UNIXNU_DIR/.cache/mesa-venv/bin/ninja" "$TOOLS_BIN/ninja"
+
+          brew install ninja glslang bison llvm shaderc spirv-tools rustup
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix rustup)/bin:$PATH"
+
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src,llvm-tools
+          rustup run "$RUST_TOOLCHAIN" rustc --version
+
+      - name: Fetch pinned Mesa source and apply Turnip + nabu A640 patches
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess
+          from pathlib import Path
+
+          root = Path(os.environ['UNIXNU_DIR'])
+          device = Path(os.environ['DEVICE_DIR'])
+          pins_path = root / 'scripts/data/adreno-compiler-inputs.json'
+          pins = json.loads(pins_path.read_text())
+          mesa = pins['mesa']
+          work = root / '.cache/mesa-work'
+          work.parent.mkdir(parents=True, exist_ok=True)
+          if work.exists():
+              shutil.rmtree(work)
+
+          for idx, url in enumerate((mesa['repository'], mesa.get('mirror'))):
+              if not url:
+                  continue
+              try:
+                  subprocess.run(['git', 'clone', '--filter=blob:none', '--no-checkout', url, str(work)], check=True)
+                  subprocess.run(['git', '-C', str(work), 'checkout', mesa['commit']], check=True)
+                  break
+              except subprocess.CalledProcessError as exc:
+                  shutil.rmtree(work, ignore_errors=True)
+                  if idx == 1 or not mesa.get('mirror'):
+                      raise SystemExit(f'Failed to clone Mesa: {exc}')
+
+          for rel in pins['patches']:
+              subprocess.run(['git', '-C', str(work), 'apply', str(root / rel)], check=True)
+
+          nabu_patch = device / 'patches/mesa-turnip-a640-trace-guard.patch'
+          if nabu_patch.is_file():
+              fwd = subprocess.run(['git', '-C', str(work), 'apply', '--check', str(nabu_patch)], capture_output=True, text=True)
+              if fwd.returncode == 0:
+                  subprocess.run(['git', '-C', str(work), 'apply', str(nabu_patch)], check=True)
+                  dest_rel = 'patches/mesa/mesa-turnip-a640-trace-guard.patch'
+                  shutil.copyfile(nabu_patch, root / dest_rel)
+                  pins['patches'].append(dest_rel)
+                  pins_path.write_text(json.dumps(pins, indent=2) + '\n')
+          PY
+
+      - name: Fetch pinned metal2vulkan source
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess
+          from pathlib import Path
+
+          root = Path(os.environ['UNIXNU_DIR'])
+          tr = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          dest = root / '.cache/gpu-reference/metal2vulkan'
+          dest.parent.mkdir(parents=True, exist_ok=True)
+          if dest.exists():
+              shutil.rmtree(dest)
+          subprocess.run(['git', 'init', '-q', str(dest)], check=True)
+          subprocess.run(['git', '-C', str(dest), 'remote', 'add', 'origin', tr['repository']], check=True)
+          subprocess.run(['git', '-C', str(dest), 'fetch', '--depth', '1', 'origin', tr['commit']], check=True)
+          subprocess.run(['git', '-C', str(dest), 'checkout', '--detach', tr['commit']], check=True)
+          PY
+
+      - name: Build Turnip, Rust bridge, and 4K-signed NativeAdrenoMetal.bundle
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          python3 scripts/build-turnip-darwin.py --target macos27
+          python3 scripts/build-adreno-metal-bridge.py --target macos27
+          python3 scripts/build-adreno-metal-plugin.py \
+            --target macos27 \
+            --no-replay \
+            --reuse-bridge \
+            --pagesize "$PAGESIZE"
+
+      - name: Package adreno-metal-plugin-macos27
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          out="$UNIXNU_DIR/build/adreno-metal-plugin-macos27"
+          stage="$RUNNER_TEMP/adreno-metal-plugin-macos27"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -a "$out/NativeAdrenoMetal.bundle" "$stage/"
+          cp -a "$out/trust.json" "$stage/"
+          for extra in \
+            adrenoprobed \
+            org.blu-sharky.adrenoprobed.plist \
+            com.apple.iomfb_fdr_loader.plist \
+            com.apple.bluetoothd.plist \
+            "Shader Cache.app" \
+            shader-cache-trust.json; do
+            if [ -e "$out/$extra" ]; then
+              cp -a "$out/$extra" "$stage/"
+            fi
+          done
+          tar -czf "$RUNNER_TEMP/adreno-metal-plugin-macos27.tar.gz" -C "$RUNNER_TEMP" adreno-metal-plugin-macos27
+
+      - name: Upload adreno-metal-plugin-macos27
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: adreno-metal-plugin-macos27
+          path: ${{ runner.temp }}/adreno-metal-plugin-macos27.tar.gz
+          retention-days: 7
+
+  kernel-and-payload:
+    name: Build Kernel & Payload (nabu_macos_4k_defconfig)
+    needs: [adreno-metal]
+    if: ${{ always() && (needs.adreno-metal.result == 'success' || needs.adreno-metal.result == 'skipped') }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+      DEFCONFIG: nabu_macos_4k_defconfig
+      UNIXNU_CI_OS: macos-27
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ inputs.unixnu_repo }}
+          ref: ${{ inputs.unixnu_ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out adapted device repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Download adreno-metal-plugin-macos27
+        if: ${{ inputs.build_gpu_addon }}
+        uses: actions/download-artifact@v4
+        with:
+          name: adreno-metal-plugin-macos27
+          path: ${{ runner.temp }}/gpu-artifact
+
+      - name: Stage adreno-metal-plugin-macos27
+        if: ${{ inputs.build_gpu_addon }}
+        run: |
+          mkdir -p build
+          tar -xzf "$RUNNER_TEMP/gpu-artifact/adreno-metal-plugin-macos27.tar.gz" -C build/
+          ls -la build/adreno-metal-plugin-macos27
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" = "x86_64" ]; then
+            host_bin="$RUNNER_TEMP/host-bin"
+            mkdir -p "$host_bin"
+            if ! command -v dtc >/dev/null 2>&1; then
+              curl -fsSL https://github.com/dgibson/dtc/archive/refs/tags/v1.7.2.tar.gz | tar -xz -C "$RUNNER_TEMP"
+              make -C "$RUNNER_TEMP/dtc-1.7.2" -j"$(sysctl -n hw.ncpu)" NO_PYTHON=1 NO_YAML=1 NO_VALGRIND=1 WARNINGS="-Wall" EXTRA_CFLAGS="-Wno-error" dtc
+              cp "$RUNNER_TEMP/dtc-1.7.2/dtc" "$host_bin/dtc"
+            fi
+            if ! command -v unifdef >/dev/null 2>&1; then
+              curl -fsSL https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz | tar -xz -C "$RUNNER_TEMP"
+              make -C "$RUNNER_TEMP/unifdef-2.12" unifdef
+              cp "$RUNNER_TEMP/unifdef-2.12/unifdef" "$host_bin/unifdef"
+            fi
+            if ! command -v mformat >/dev/null 2>&1 || ! command -v mcopy >/dev/null 2>&1; then
+              curl -fsSL https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz | tar -xz -C "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP/mtools-4.0.50" && ./configure --without-x --disable-floppyd && make -j"$(sysctl -n hw.ncpu)" mtools)
+              cp "$RUNNER_TEMP/mtools-4.0.50/mtools" "$host_bin/mtools"
+              ln -sf mtools "$host_bin/mformat"
+              ln -sf mtools "$host_bin/mcopy"
+              ln -sf mtools "$host_bin/mdir"
+            fi
+            echo "$host_bin" >> "$GITHUB_PATH"
+          else
+            brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
+            if ! command -v unifdef >/dev/null; then
+              brew install unifdef
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
+            if [ -d "$(brew --prefix rustup)/bin" ]; then
+              echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+            fi
+          fi
+          xcodebuild -version
+
+      - name: Configure and fetch
+        run: |
+          ./unixnu defconfig "$DEFCONFIG" -D "$UNIXNU_DEVICE" --os "$UNIXNU_CI_OS"
+          ./unixnu fetch --os "$UNIXNU_CI_OS"
+
+      - name: Build kernel
+        run: |
+          ./unixnu build kernel --os "$UNIXNU_CI_OS"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Build payload
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          ./unixnu build payload --os "$UNIXNU_CI_OS"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Stage private deployment bundle
+        run: |
+          BUNDLE="$RUNNER_TEMP/nabu-macos27-bundle"
+          rm -rf "$BUNDLE"
+          mkdir -p "$BUNDLE"
+          find out -maxdepth 4 -ls || true
+          if [ -d out/nabu ]; then
+            cp -a out/nabu "$BUNDLE/out-nabu"
+          fi
+          if [ -f build/nabu-source-storage/root-policies.bin ]; then
+            mkdir -p "$BUNDLE/storage"
+            cp -a build/nabu-source-storage/root-policies.bin "$BUNDLE/storage/"
+          fi
+          # Remove huge cached IPSW or intermediate build trees if any got copied
+          find "$BUNDLE" -name "*.ipsw" -delete
+          tar -czf "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz" -C "$RUNNER_TEMP" nabu-macos27-bundle
+          ls -lh "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
+          shasum -a 256 "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
+
+      - name: Upload private build bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nabu-macos27-bundle
+          path: ${{ runner.temp }}/nabu-macos27-bundle.tar.gz
+          retention-days: 7
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nabu-macos27-failure-logs
+          path: |
+            out/**/logs/*.log
+            build/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7

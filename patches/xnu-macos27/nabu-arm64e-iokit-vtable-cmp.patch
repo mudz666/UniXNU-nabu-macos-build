@@ -1,0 +1,83 @@
+Fix arm64e OSMemberFunctionCast virtual-method pointer comparisons on Linux Clang.
+
+When compiling arm64e with -fptrauth-function-pointer-type-discrimination on a
+toolchain that lacks __builtin_load_member_function_pointer, OSMemberFunctionCast()
+falls back to OSMetaClassBase::_ptmf2ptf(), which ignores `self` and returns the
+same shared `_vfpthunk_` for every class. Three IOKit power-management and workloop
+checks compare two OSMemberFunctionCast() results to detect virtual overrides:
+
+1. IOWorkLoop::eventSourcePerformsWork() compares inEventSource vs controlG for
+   &IOEventSource::checkForWork. Because ptr1 == ptr2 is always true, every
+   IOEventSource subclass that does not set kActive (notably IOPMRequestQueue,
+   IOPMWorkQueue, IOPMCompletionQueue, IOPMPowerStateQueue) is misclassified as
+   passive and placed on passiveEventChain, so gIOPMWorkLoop never processes any
+   power-management request (leaving NabuUsbNub/AppleUSBXHCI stuck at ps=0 and
+   AppleUSBHostPort::forcePowerGated timing out after 5001ms with 0xe00002d6).
+2. IOService::handleRegisterPowerDriver() compares root vs this for
+   powerStateDidChangeTo / powerStateWillChangeTo, skipping fInterestedDrivers
+   registration so AppleUSBXHCI / AppleUSBHostPort never receive power callbacks.
+3. IOService::PMinit() compares getResourceService() vs this for powerChangeDone,
+   leaving fPCDFunctionOverride false.
+
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -712,6 +712,12 @@
+ 		result = true;
+ #endif
+ 	} else if (controlG) {
++#if __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++    !__has_builtin(__builtin_load_member_function_pointer)
++		if (inEventSource->getMetaClass() == controlG->getMetaClass()) {
++			result = false;
++		}
++#else
+ 		void *  ptr1;
+ 		void *  ptr2;
+ 
+@@ -721,6 +727,7 @@
+ 		if (ptr1 == ptr2) {
+ 			result = false;
+ 		}
++#endif
+ 	}
+ 
+ 	return result;
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -507,12 +507,17 @@
+ 		assert(fDriverCallEntry);
+ 
+ 		// Check for powerChangeDone override.
++#if __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++    !__has_builtin(__builtin_load_member_function_pointer)
++		fPCDFunctionOverride = true;
++#else
+ 		if (OSMemberFunctionCast(void (*)(void),
+ 		    getResourceService(), &IOService::powerChangeDone) !=
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
+ 		}
++#endif
+ 
+ #if PM_VARS_SUPPORT
+ 		IOPMprot * prot = new IOPMprot;
+@@ -1338,6 +1343,10 @@
+ 
+ 		root = getPlatform()->getProvider();
+ 		assert(root);
++#if __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++    !__has_builtin(__builtin_load_member_function_pointer)
++		if (root || !root) {
++#else
+ 		if (!root ||
+ 		    ((OSMemberFunctionCast(void (*)(void),
+ 		    root, &IOService::powerStateDidChangeTo)) !=
+@@ -1347,6 +1356,7 @@
+ 		    root, &IOService::powerStateWillChangeTo)) !=
+ 		    ((OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerStateWillChangeTo))))) {
++#endif
+ 			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
+ 				PM_LOCK();
+ 				fInterestedDrivers->appendNewInformee(powerDriver);

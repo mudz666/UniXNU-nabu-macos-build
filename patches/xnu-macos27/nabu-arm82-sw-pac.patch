@@ -1,0 +1,1559 @@
+diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
+index e2a736c..b1adaae 100644
+--- a/osfmk/arm/machine_routines_apple.c
++++ b/osfmk/arm/machine_routines_apple.c
+@@ -249,7 +249,7 @@ ml_default_jop_pid(void)
+ #if HAS_PARAVIRTUALIZED_PAC
+ 	vmapple_pac_get_default_keys();
+ 	return vmapple_default_jop_pid;
+-#elif HAS_NATIVE_PAC
++#elif HAS_NATIVE_PAC || HAS_SOFT_PAC
+ 	/*
+ 	 * Every process signs with the one architectural key set, so this value
+ 	 * selects no key. It must not be 0: the shared region and dyld pagers
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -424,7 +424,12 @@
+ #define PTOV_TABLE_SIZE 8
+ #endif /* HAS_MTE */
+ 
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++_Static_assert(sizeof(ptov_table_entry) == 24, "locore.s SW PAC EL0 fast-path expects 24-byte ptov_table_entry");
++SECURITY_READ_ONLY_LATE(ptov_table_entry)               ptov_table[PTOV_TABLE_SIZE];
++#else
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
++#endif
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ #define ARM64_PAGE_UNGUARDED (0)
+diff --git a/osfmk/arm64/asm.h b/osfmk/arm64/asm.h
+index 84deb3f..c960b44 100644
+--- a/osfmk/arm64/asm.h
++++ b/osfmk/arm64/asm.h
+@@ -165,7 +165,7 @@
+ .endmacro
+ 
+ .macro ARM64_STACK_EPILOG
+-#if __has_feature(ptrauth_returns)
++#if __has_feature(ptrauth_returns) && !HAS_SOFT_PAC
+ 	retab
+ #else
+ 	ret
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+index a191eb3..2918c2e 100644
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -168,7 +168,7 @@
+  * Returns to the address reloaded into LR, authenticating if needed.
+  */
+ .macro	cswitch_epilogue
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && !HAS_SOFT_PAC
+ 	retaa
+ #else
+ 	ret
+@@ -353,7 +353,7 @@ LEXT(Call_continuation)
+ 
+ 	mov		x0, x21								// Set the first parameter
+ 	mov		x1, x22								// Set the wait result arg
+-#ifdef HAS_APPLE_PAC
++#if defined(HAS_APPLE_PAC) && !HAS_SOFT_PAC
+ 	mov		x21, THREAD_CONTINUE_T_DISC
+ 	blraa	x20, x21							// Branch to the continuation
+ #else
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 51ab98c..814ce0d 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -628,6 +628,15 @@ Lel0_serror_vector_64:
+ el1_sp0_synchronous_vector_long:
+ 	stp		x0, x1, [sp, #-16]!				// Save x0 and x1 to the exception stack
+ 	mrs		x1, ESR_EL1							// Get the exception syndrome
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++	lsr		x0, x1, #ESR_EC_SHIFT
++	cbnz	x0, Lel1_sp0_sync_ec_nonzero
++	ldp		x0, x1, [sp], #16
++	b		Larm82_sw_pac_el1_sp0
++Lel1_sp0_sync_ec_nonzero:
++	ldr		x0, [sp]
++Lel1_sp0_sync_not_sw_pac:
++#endif /* HAS_SOFT_PAC */
+ 	/* If the stack pointer is corrupt, it will manifest either as a data abort
+ 	 * (syndrome 0x25) or a misaligned pointer (syndrome 0x26). We can check
+ 	 * these quickly by testing bit 5 of the exception class.
+@@ -695,7 +704,7 @@ Lkernel_stack_valid:
+ 
+ 	/* Pass done-label address in x0, PAC-signed with SP as modifier */
+ 	adr		x0, Lel1_sp0_redzone_done_\@
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && !HAS_SOFT_PAC
+ 	pacia		x0, sp
+ #endif
+ 	b		EXT(fleh_check_map_redzone)
+@@ -749,6 +758,18 @@ el1_sp0_serror_vector_long:
+ .endmacro
+ 
+ el1_sp1_synchronous_vector_long:
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++	/* Intercept ESR_EC_UNCATEGORIZED before CHECK_EXCEPTION_STACK clobbers x18. */
++	stp		x0, x1, [sp, #-16]!
++	mrs		x1, ESR_EL1
++	lsr		x0, x1, #ESR_EC_SHIFT
++	cbnz	x0, 1f
++	ldp		x0, x1, [sp], #16
++	b		Larm82_sw_pac_el1_sp1
++1:
++	ldp		x0, x1, [sp], #16
++Lel1_sp1_sync_not_sw_pac:
++#endif /* HAS_SOFT_PAC */
+ 	/*
+ 	 * Before making our first (potentially faulting) memory access, check if we
+ 	 * previously tried and failed to execute this vector. If we did, it's not
+@@ -852,7 +873,7 @@ LEXT(el1_sp1_synchronous_vector_long_spill_failed)
+ 	/* This was a test; return to fault handler so they can fixup the system. */
+ 	mrs		x0, TPIDR_EL1
+ 	ldr		x16, [x0, TH_EXPECTED_FAULT_HANDLER]
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && !HAS_SOFT_PAC
+ 	movk	x17, #TH_EXPECTED_FAULT_HANDLER_DIVERSIFIER
+ 	autia	x16, x17
+ #endif /* ptrauth_calls */
+@@ -993,7 +1014,25 @@ el0_synchronous_vector_64_long:
+ 	mov		sp, x1
+ .endmacro
+ 
+ el0_synchronous_vector_64_long:
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC && !__ARM_KERNEL_PROTECT__
++	/*
++	 * Fast-path check for EL0 ESR_EC_UNCATEGORIZED (SW PAC / ARMv8.3+ emul).
++	 * If EC != 0 or SPSR_EL1.SS != 0 (single-stepping), restore x0/x1 and
++	 * fall straight into EL0_64_VECTOR with zero clobbered state.
++	 */
++	stp		x0, x1, [sp, #-16]!
++	mrs		x1, ESR_EL1
++	lsr		x0, x1, #ESR_EC_SHIFT
++	cbnz	x0, Lel0_sync_not_sw_pac
++	mrs		x1, SPSR_EL1
++	tbnz	x1, #PSR64_SS_SHIFT, Lel0_sync_not_sw_pac
++	ldp		x0, x1, [sp], #16
++	b		Larm82_sw_pac_el0
++Lel0_sync_not_sw_pac:
++	ldp		x0, x1, [sp], #16
++Lel0_sync_sw_pac_fallback:
++#endif /* HAS_SOFT_PAC && !__ARM_KERNEL_PROTECT__ */
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+@@ -1075,7 +1114,7 @@ check_ktrr_sctlr_trap:
+ 	.text
+ 	.align 2
+ fleh_dispatch64:
+-#if HAS_APPLE_PAC
++#if HAS_APPLE_PAC && !HAS_SOFT_PAC
+ 	pacia	x1, sp
+ #endif
+ 
+@@ -1173,7 +1212,7 @@ fleh_dispatch64:
+ 
+ 	/* Dispatch to FLEH */
+ 
+-#if HAS_APPLE_PAC
++#if HAS_APPLE_PAC && !HAS_SOFT_PAC
+ 	braa	x22,sp
+ #else
+ 	br		x22
+@@ -1604,7 +1643,7 @@ Lfleh_check_map_redzone_skip:
+ 	 */
+ 	add		sp, sp, ARM_CONTEXT_SIZE			// Deallocate exception frame
+ 	ldr		x0, [sp], #16					// x0 = PAC'd continue_addr
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && !HAS_SOFT_PAC
+ 	braa		x0, sp						// Branch with authenticate to continue label
+ #else
+ 	br		x0						// Branch to continue label
+@@ -2569,7 +2608,7 @@ LEXT(ppl_dispatch)
+ 	 */
+ 
+ 	/* Invoke the PPL method. */
+-#ifdef HAS_APPLE_PAC
++#if defined(HAS_APPLE_PAC) && !HAS_SOFT_PAC
+ 	blraa		x10, x9
+ #else
+ 	blr		x10
+@@ -2599,7 +2638,7 @@ LEXT(ppl_bootstrap_dispatch)
+ 	ldr		x10, [x9]
+ 
+ 	/* Invoke the requested PPL routine. */
+-#ifdef HAS_APPLE_PAC
++#if defined(HAS_APPLE_PAC) && !HAS_SOFT_PAC
+ 	blraa		x10, x9
+ #else
+ 	blr		x10
+@@ -2619,7 +2658,7 @@ LEXT(ppl_bootstrap_dispatch)
+ 	/* Pop the stack frame. */
+ 	ldp		x29, x30, [sp, #0x10]
+ 	ldp		x20, x21, [sp], #0x20
+-#if __has_feature(ptrauth_returns)
++#if __has_feature(ptrauth_returns) && !HAS_SOFT_PAC
+ 	retab
+ #else
+ 	ret
+@@ -2931,3 +2970,782 @@ Lpanic_lockdown_record_debug_data_done:
+ //#include	"globals_asm.h"
+ 
+ /* vim: set ts=4: */
++
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++/*
++ * ARMv8.2 Software PAC Trap-and-Emulate EL1 fast-path (SM8150 / Kryo 485).
++ * Pure ARMv8.2 assembly: zero C calls, zero locks, zero PAC instructions,
++ * so EL1 code compiled with -arch arm64e (including sleh.c and SPSel=1 paths)
++ * can never trigger recursive ESR_EC_UNCATEGORIZED exceptions.
++ *
++ * Frame layout on SP_EL1 (288 bytes = 18 * 16):
++ *   [sp, #0x000..#0x0EF] : x0..x29
++ *   [sp, #0x0F0]         : x30 (lr)
++ *   [sp, #0x0F8]         : original sp (SP_EL0 for sp0, caller SP_EL1 for sp1)
++ *   [sp, #0x100]         : is_sp1 (0 = sp0, 1 = sp1)
++ *   [sp, #0x108]         : saved ELR_EL1 (pc)
++ *   [sp, #0x110]         : sp_dirty (0 = unchanged, 1 = write back SP_EL0)
++ */
++	.text
++	.align 2
++Larm82_sw_pac_el1_sp0:
++	sub		sp, sp, #288
++	stp		x0, x1, [sp, #0x000]
++	mov		x0, #0
++	str		x0, [sp, #0x100]
++	str		x0, [sp, #0x110]
++	mrs		x0, SP_EL0
++	str		x0, [sp, #0x0F8]
++	b		Larm82_sw_pac_el1_common
++
++Larm82_sw_pac_el1_sp1:
++	sub		sp, sp, #288
++	stp		x0, x1, [sp, #0x000]
++	mov		x0, #1
++	str		x0, [sp, #0x100]
++	mov		x0, #0
++	str		x0, [sp, #0x110]
++	add		x0, sp, #288
++	str		x0, [sp, #0x0F8]
++
++Larm82_sw_pac_el1_common:
++	stp		x2, x3, [sp, #0x010]
++	stp		x4, x5, [sp, #0x020]
++	stp		x6, x7, [sp, #0x030]
++	stp		x8, x9, [sp, #0x040]
++	stp		x10, x11, [sp, #0x050]
++	stp		x12, x13, [sp, #0x060]
++	stp		x14, x15, [sp, #0x070]
++	stp		x16, x17, [sp, #0x080]
++	stp		x18, x19, [sp, #0x090]
++	stp		x20, x21, [sp, #0x0A0]
++	stp		x22, x23, [sp, #0x0B0]
++	stp		x24, x25, [sp, #0x0C0]
++	stp		x26, x27, [sp, #0x0D0]
++	stp		x28, x29, [sp, #0x0E0]
++	str		x30, [sp, #0x0F0]
++
++	mrs		x10, ELR_EL1
++	str		x10, [sp, #0x108]
++	tst		x10, #3
++	b.ne	Lsw_pac_el1_not_pac
++	lsr		x11, x10, #55
++	cbz		x11, Lsw_pac_el1_not_pac
++	ldr		w9, [x10]						// w9 = faulting EL1 instruction
++
++	/* 1. PAC{I,D}{A,B}, AUT{I,D}{A,B}, PAC*Z, AUT*Z, XPAC{I,D} */
++	movz	w11, #0xDAC1, lsl #16
++	movz	w12, #0xFFFF, lsl #16
++	movk	w12, #0x8000
++	and		w13, w9, w12
++	cmp		w13, w11
++	b.ne	Lsw_pac_el1_chk_pacga
++	ubfx	w11, w9, #10, #5				// op = bits[14:10]
++	cmp		w11, #0x11
++	b.hi	Lsw_pac_el1_chk_pacga
++	cmp		w11, #0x08
++	b.lo	1f
++	ubfx	w12, w9, #5, #5					// Rn must be 31 for PAC*Z/AUT*Z/XPAC*
++	cmp		w12, #31
++	b.ne	Lsw_pac_el1_chk_pacga
++1:
++	and		w12, w9, #0x1F					// rd
++	cmp		w12, #31
++	b.eq	Lsw_pac_el1_adv4
++	ldr		x13, [sp, x12, lsl #3]
++	/* Data-key ops: op in {2,3,6,7,10,11,14,15,17}; I-key otherwise */
++	cmp		w11, #0x10
++	b.lo	2f
++	tst		w11, #1							// XPACI (0x10) vs XPACD (0x11)
++	b.ne	3f
++	b		4f
++2:
++	tst		w11, #2							// bit 1 selects data key for op < 0x10
++	b.eq	4f
++3:
++	tbz		x13, #55, 31f
++	orr		x13, x13, #0xFF00000000000000
++	b		5f
++31:
++	and		x13, x13, #0xFF00FFFFFFFFFFFF
++	b		5f
++4:
++	sbfx	x13, x13, #0, #56
++5:
++	str		x13, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_pacga:
++	/* 2. PACGA Xd, Xn, Xm : (insn & 0xFFE0FC00) == 0x9AC03000 */
++	movz	w11, #0xFFE0, lsl #16
++	movk	w11, #0xFC00
++	movz	w12, #0x9AC0, lsl #16
++	movk	w12, #0x3000
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_chk_ret
++	and		w12, w9, #0x1F					// rd
++	cmp		w12, #31
++	b.eq	Lsw_pac_el1_adv4
++	ubfx	w11, w9, #5, #5					// rn (31 = XZR)
++	mov		x13, #0
++	cmp		w11, #31
++	b.eq	1f
++	ldr		x13, [sp, x11, lsl #3]
++1:
++	ubfx	w11, w9, #16, #5				// rm (31 = SP, stored at slot 31)
++	ldr		x14, [sp, x11, lsl #3]
++	eor		x15, x13, x14
++	eor		x15, x15, x14, lsl #32
++	add		x15, x15, x15, lsl #17
++	eor		x15, x15, x15, ror #29
++	eor		x15, x15, x14, lsr #3
++	and		x15, x15, #0xffffffff00000000
++	str		x15, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_ret:
++	/* 3. RETAA (0xD65F0BFF) / RETAB (0xD65F0FFF) */
++	movz	w11, #0xD65F, lsl #16
++	movk	w11, #0x0BFF
++	cmp		w9, w11
++	b.eq	1f
++	movk	w11, #0x0FFF
++	cmp		w9, w11
++	b.ne	Lsw_pac_el1_chk_bra
++1:
++	ldr		x12, [sp, #0x0F0]				// lr
++	sbfx	x12, x12, #0, #56
++	b		Lsw_pac_el1_set_pc
++
++Lsw_pac_el1_chk_bra:
++	/* 4. BRAAZ/BRABZ/BLRAAZ/BLRABZ and BRAA/BRAB/BLRAA/BLRAB */
++	movz	w11, #0xFFDF, lsl #16
++	movk	w11, #0xF81F
++	movz	w12, #0xD61F, lsl #16
++	movk	w12, #0x081F
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.eq	1f
++	movk	w11, #0xF800
++	movz	w12, #0xD71F, lsl #16
++	movk	w12, #0x0800
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_chk_ldra
++1:
++	ubfx	w11, w9, #5, #5					// rn (31 = XZR)
++	mov		x12, #0
++	cmp		w11, #31
++	b.eq	2f
++	ldr		x12, [sp, x11, lsl #3]
++	sbfx	x12, x12, #0, #56
++2:
++	tbz		w9, #21, Lsw_pac_el1_set_pc		// bit 21 = 1 for BLRA*
++	add		x13, x10, #4
++	str		x13, [sp, #0x0F0]				// lr = pc + 4
++	b		Lsw_pac_el1_set_pc
++
++Lsw_pac_el1_chk_ldra:
++	/* 5. LDRAA / LDRAB : (insn & 0xFF200400) == 0xF8200400 */
++	movz	w11, #0xFF20, lsl #16
++	movk	w11, #0x0400
++	movz	w12, #0xF820, lsl #16
++	movk	w12, #0x0400
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_chk_v83
++	ubfx	w11, w9, #5, #5					// rn (31 = SP)
++	/* Refuse SP_EL1 writeback inside the SP_EL1 handler; let C path report it */
++	tbz		w9, #11, 1f
++	cmp		w11, #31
++	b.ne	1f
++	ldr		x12, [sp, #0x100]
++	cbnz	x12, Lsw_pac_el1_not_pac
++1:
++	ldr		x14, [sp, x11, lsl #3]			// base
++	tbz		x14, #55, 2f
++	orr		x14, x14, #0xFF00000000000000
++	b		3f
++2:
++	and		x14, x14, #0xFF00FFFFFFFFFFFF
++3:
++	ubfx	w12, w9, #12, #9				// imm9
++	ubfx	w13, w9, #22, #1				// S
++	bfi		w12, w13, #9, #1				// imm10
++	sbfx	x13, x12, #0, #10				// sign-extend imm10
++	add		x14, x14, x13, lsl #3			// addr = base + (imm10 << 3)
++	tbz		x14, #55, Lsw_pac_el1_not_pac	// refuse NULL / user addr in EL1 fast-path
++	ldr		x15, [x14]
++	tbz		w9, #11, 4f						// W bit (writeback)
++	str		x14, [sp, x11, lsl #3]
++	cmp		w11, #31
++	b.ne	4f
++	mov		x13, #1
++	str		x13, [sp, #0x110]
++4:
++	and		w12, w9, #0x1F					// rt
++	cmp		w12, #31
++	b.eq	Lsw_pac_el1_adv4
++	str		x15, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_v83:
++	/* 6. MSR DIT, #imm : (insn & 0xFFFFF0FF) == 0xD503405F -> NOP */
++	movz	w11, #0xFFFF, lsl #16
++	movk	w11, #0xF0FF
++	movz	w12, #0xD503, lsl #16
++	movk	w12, #0x405F
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.eq	Lsw_pac_el1_adv4
++
++	/* 7. SB (0xD50330FF) -> dsb sy; isb */
++	movz	w12, #0xD503, lsl #16
++	movk	w12, #0x30FF
++	cmp		w9, w12
++	b.ne	Lsw_pac_el1_chk_sys
++	dsb		sy
++	isb
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_sys:
++	/* 8. MRS/MSR Xt, DIT (0xD51B42A0/0xD53B42A0) & S3_5_C15_C2_6 (0xD51DF2C0/0xD53DF2C0) -> RAZ/WI */
++	movz	w11, #0xFFDF, lsl #16
++	movk	w11, #0xFFE0
++	and		w13, w9, w11
++	movz	w12, #0xD51B, lsl #16
++	movk	w12, #0x42A0
++	cmp		w13, w12
++	b.eq	1f
++	movz	w12, #0xD51D, lsl #16
++	movk	w12, #0xF2C0
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_chk_packey
++1:
++	tbz		w9, #21, Lsw_pac_el1_adv4		// bit 21 = 0 for MSR (WI)
++	and		w12, w9, #0x1F					// rt
++	cmp		w12, #31
++	b.eq	Lsw_pac_el1_adv4
++	str		xzr, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_packey:
++	/* 9. MRS Xt, APIA/APIB/APDA/APDB/APGA Key EL1 -> RAZ */
++	movz	w11, #0xFFFF, lsl #16
++	movk	w11, #0xFF80
++	and		w13, w9, w11
++	movz	w12, #0xD538, lsl #16
++	movk	w12, #0x2100
++	cmp		w13, w12
++	b.eq	1f
++	movk	w12, #0x2200
++	cmp		w13, w12
++	b.eq	1f
++	movk	w11, #0xFFC0
++	and		w13, w9, w11
++	movk	w12, #0x2300
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_chk_sha3
++1:
++	and		w12, w9, #0x1F
++	cmp		w12, #31
++	b.eq	Lsw_pac_el1_adv4
++	str		xzr, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_sha3:
++	/* 10. FEAT_SHA3 EOR3.16B / BCAX.16B : (insn & 0xFFC08000) == 0xCE000000 */
++	movz	w11, #0xFFC0, lsl #16
++	movk	w11, #0x8000
++	movz	w12, #0xCE00, lsl #16
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_not_pac
++	mov		w0, w9
++	bl		EXT(arm82_sw_emul_eor3_bcax)
++	cbz		w0, Lsw_pac_el1_not_pac
++	ldr		x10, [sp, #0x108]				// reload saved ELR_EL1
++
++Lsw_pac_el1_adv4:
++	add		x12, x10, #4
++Lsw_pac_el1_set_pc:
++	msr		ELR_EL1, x12
++	ldr		x12, [sp, #0x110]
++	cbz		x12, 1f
++	ldr		x12, [sp, #0x0F8]
++	msr		SP_EL0, x12
++1:
++	ldr		x30, [sp, #0x0F0]
++	ldp		x28, x29, [sp, #0x0E0]
++	ldp		x26, x27, [sp, #0x0D0]
++	ldp		x24, x25, [sp, #0x0C0]
++	ldp		x22, x23, [sp, #0x0B0]
++	ldp		x20, x21, [sp, #0x0A0]
++	ldp		x18, x19, [sp, #0x090]
++	ldp		x16, x17, [sp, #0x080]
++	ldp		x14, x15, [sp, #0x070]
++	ldp		x12, x13, [sp, #0x060]
++	ldp		x10, x11, [sp, #0x050]
++	ldp		x8, x9, [sp, #0x040]
++	ldp		x6, x7, [sp, #0x030]
++	ldp		x4, x5, [sp, #0x020]
++	ldp		x2, x3, [sp, #0x010]
++	ldp		x0, x1, [sp, #0x000]
++	add		sp, sp, #288
++	eret
++	dsb		nsh
++	isb
++
++Lsw_pac_el1_not_pac:
++	ldr		x12, [sp, #0x100]
++	ldr		x30, [sp, #0x0F0]
++	ldp		x28, x29, [sp, #0x0E0]
++	ldp		x26, x27, [sp, #0x0D0]
++	ldp		x24, x25, [sp, #0x0C0]
++	ldp		x22, x23, [sp, #0x0B0]
++	ldp		x20, x21, [sp, #0x0A0]
++	ldp		x18, x19, [sp, #0x090]
++	ldp		x16, x17, [sp, #0x080]
++	ldp		x14, x15, [sp, #0x070]
++	/* Use x12 flag before restoring x12/x13 */
++	cbnz	x12, 1f
++	ldp		x12, x13, [sp, #0x060]
++	ldp		x10, x11, [sp, #0x050]
++	ldp		x8, x9, [sp, #0x040]
++	ldp		x6, x7, [sp, #0x030]
++	ldp		x4, x5, [sp, #0x020]
++	ldp		x2, x3, [sp, #0x010]
++	ldp		x0, x1, [sp, #0x000]
++	add		sp, sp, #288
++	stp		x0, x1, [sp, #-16]!
++	mrs		x1, ESR_EL1
++	b		Lel1_sp0_sync_not_sw_pac
++1:
++	ldp		x12, x13, [sp, #0x060]
++	ldp		x10, x11, [sp, #0x050]
++	ldp		x8, x9, [sp, #0x040]
++	ldp		x6, x7, [sp, #0x030]
++	ldp		x4, x5, [sp, #0x020]
++	ldp		x2, x3, [sp, #0x010]
++	ldp		x0, x1, [sp, #0x000]
++	add		sp, sp, #288
++	b		Lel1_sp1_sync_not_sw_pac
++
++/*
++ * Pure ARMv8.0 helper to emulate FEAT_SHA3 EOR3.16B / BCAX.16B on live NEON
++ * registers q0..q31. Returns 1 on success, 0 if FP/SIMD is disabled.
++ * Clobbers only caller-saved GPRs x0..x10.
++ */
++	.text
++	.align 2
++	.globl EXT(arm82_sw_emul_eor3_bcax)
++LEXT(arm82_sw_emul_eor3_bcax)
++	ARM64_PROLOG
++	mrs		x1, CPACR_EL1
++	tbz		x1, #20, 9f
++	sub		sp, sp, #512
++	stp		q0,  q1,  [sp, #0x000]
++	stp		q2,  q3,  [sp, #0x020]
++	stp		q4,  q5,  [sp, #0x040]
++	stp		q6,  q7,  [sp, #0x060]
++	stp		q8,  q9,  [sp, #0x080]
++	stp		q10, q11, [sp, #0x0A0]
++	stp		q12, q13, [sp, #0x0C0]
++	stp		q14, q15, [sp, #0x0E0]
++	stp		q16, q17, [sp, #0x100]
++	stp		q18, q19, [sp, #0x120]
++	stp		q20, q21, [sp, #0x140]
++	stp		q22, q23, [sp, #0x160]
++	stp		q24, q25, [sp, #0x180]
++	stp		q26, q27, [sp, #0x1A0]
++	stp		q28, q29, [sp, #0x1C0]
++	stp		q30, q31, [sp, #0x1E0]
++	and		w1, w0, #0x1F					// rd
++	ubfx	w2, w0, #5, #5					// rn
++	ubfx	w3, w0, #16, #5					// rm
++	ubfx	w4, w0, #10, #5					// ra
++	add		x1, sp, x1, lsl #4
++	add		x2, sp, x2, lsl #4
++	add		x3, sp, x3, lsl #4
++	add		x4, sp, x4, lsl #4
++	ldp		x5, x6, [x2]
++	ldp		x7, x8, [x3]
++	ldp		x9, x10, [x4]
++	tbnz	w0, #21, 1f						// bit 21: 0 = EOR3, 1 = BCAX
++	eor		x5, x5, x7
++	eor		x5, x5, x9
++	eor		x6, x6, x8
++	eor		x6, x6, x10
++	b		2f
++1:
++	bic		x7, x7, x9
++	eor		x5, x5, x7
++	bic		x8, x8, x10
++	eor		x6, x6, x8
++2:
++	stp		x5, x6, [x1]
++	ldp		q0,  q1,  [sp, #0x000]
++	ldp		q2,  q3,  [sp, #0x020]
++	ldp		q4,  q5,  [sp, #0x040]
++	ldp		q6,  q7,  [sp, #0x060]
++	ldp		q8,  q9,  [sp, #0x080]
++	ldp		q10, q11, [sp, #0x0A0]
++	ldp		q12, q13, [sp, #0x0C0]
++	ldp		q14, q15, [sp, #0x0E0]
++	ldp		q16, q17, [sp, #0x100]
++	ldp		q18, q19, [sp, #0x120]
++	ldp		q20, q21, [sp, #0x140]
++	ldp		q22, q23, [sp, #0x160]
++	ldp		q24, q25, [sp, #0x180]
++	ldp		q26, q27, [sp, #0x1A0]
++	ldp		q28, q29, [sp, #0x1C0]
++	ldp		q30, q31, [sp, #0x1E0]
++	add		sp, sp, #512
++	mov		w0, #1
++	ret
++9:
++	mov		w0, #0
++	ret
++
++/*
++ * Pure ARMv8.0 helper to read live FP/SIMD double register d0..d31 into *out.
++ * Returns 1 on success, 0 if FP/SIMD is disabled in CPACR_EL1.
++ * Clobbers only x0 and x2.
++ */
++	.text
++	.align 2
++	.globl EXT(arm82_sw_read_dreg)
++LEXT(arm82_sw_read_dreg)
++	ARM64_PROLOG
++	mrs		x2, CPACR_EL1
++	tbz		x2, #20, Lsw_read_dreg_fail
++	and		w0, w0, #0x1F
++	adr		x2, Lsw_read_dreg_tbl
++	add		x2, x2, x0, lsl #3
++	br		x2
++	.align 3
++Lsw_read_dreg_tbl:
++	str		d0,  [x1]; b Lsw_read_dreg_ok
++	str		d1,  [x1]; b Lsw_read_dreg_ok
++	str		d2,  [x1]; b Lsw_read_dreg_ok
++	str		d3,  [x1]; b Lsw_read_dreg_ok
++	str		d4,  [x1]; b Lsw_read_dreg_ok
++	str		d5,  [x1]; b Lsw_read_dreg_ok
++	str		d6,  [x1]; b Lsw_read_dreg_ok
++	str		d7,  [x1]; b Lsw_read_dreg_ok
++	str		d8,  [x1]; b Lsw_read_dreg_ok
++	str		d9,  [x1]; b Lsw_read_dreg_ok
++	str		d10, [x1]; b Lsw_read_dreg_ok
++	str		d11, [x1]; b Lsw_read_dreg_ok
++	str		d12, [x1]; b Lsw_read_dreg_ok
++	str		d13, [x1]; b Lsw_read_dreg_ok
++	str		d14, [x1]; b Lsw_read_dreg_ok
++	str		d15, [x1]; b Lsw_read_dreg_ok
++	str		d16, [x1]; b Lsw_read_dreg_ok
++	str		d17, [x1]; b Lsw_read_dreg_ok
++	str		d18, [x1]; b Lsw_read_dreg_ok
++	str		d19, [x1]; b Lsw_read_dreg_ok
++	str		d20, [x1]; b Lsw_read_dreg_ok
++	str		d21, [x1]; b Lsw_read_dreg_ok
++	str		d22, [x1]; b Lsw_read_dreg_ok
++	str		d23, [x1]; b Lsw_read_dreg_ok
++	str		d24, [x1]; b Lsw_read_dreg_ok
++	str		d25, [x1]; b Lsw_read_dreg_ok
++	str		d26, [x1]; b Lsw_read_dreg_ok
++	str		d27, [x1]; b Lsw_read_dreg_ok
++	str		d28, [x1]; b Lsw_read_dreg_ok
++	str		d29, [x1]; b Lsw_read_dreg_ok
++	str		d30, [x1]; b Lsw_read_dreg_ok
++	str		d31, [x1]; b Lsw_read_dreg_ok
++Lsw_read_dreg_ok:
++	mov		w0, #1
++	ret
++Lsw_read_dreg_fail:
++	mov		w0, #0
++	ret
++
++#if !__ARM_KERNEL_PROTECT__
++/*
++ * ARMv8.2 Software PAC Trap-and-Emulate EL0 fast-path (SM8150 / Kryo 485).
++ * Pure ARMv8.2 assembly on SP_EL1: translates ELR_EL1 via AT S1E0R +
++ * ptov_table physmap VA (immune to PAN and concurrent SMP munmap), emulates
++ * register-only EL0 PAC / ARMv8.3+ instructions, and returns directly via eret
++ * without spilling arm_saved_state_t or recomputing jophash.
++ *
++ * Falls back cleanly to Lel0_sync_sw_pac_fallback (restoring all GPRs and
++ * SP_EL1 untouched) for:
++ *   - unaligned or kernel-range ELR_EL1
++ *   - AT S1E0R translation fault (PAR_EL1.F == 1) or PA not in ptov_table
++ *   - LDRAA / LDRAB (user memory load that may legitimately page-fault)
++ *   - FEAT_SHA3 EOR3 / BCAX and any unrecognized instruction
++ *
++ * Frame layout on SP_EL1 (256 bytes = 16 * 16):
++ *   [sp, #0x000..#0x0EF] : x0..x29
++ *   [sp, #0x0F0]         : x30 (lr)
++ *   [sp, #0x0F8]         : SP_EL0 (read-only slot 31 for PACGA Rm=31)
++ */
++	.text
++	.align 2
++Larm82_sw_pac_el0:
++	sub		sp, sp, #256
++	stp		x0, x1, [sp, #0x000]
++	stp		x2, x3, [sp, #0x010]
++	stp		x4, x5, [sp, #0x020]
++	stp		x6, x7, [sp, #0x030]
++	stp		x8, x9, [sp, #0x040]
++	stp		x10, x11, [sp, #0x050]
++	stp		x12, x13, [sp, #0x060]
++	stp		x14, x15, [sp, #0x070]
++	stp		x16, x17, [sp, #0x080]
++	stp		x18, x19, [sp, #0x090]
++	stp		x20, x21, [sp, #0x0A0]
++	stp		x22, x23, [sp, #0x0B0]
++	stp		x24, x25, [sp, #0x0C0]
++	stp		x26, x27, [sp, #0x0D0]
++	stp		x28, x29, [sp, #0x0E0]
++	mrs		x10, SP_EL0
++	stp		x30, x10, [sp, #0x0F0]
++
++	mrs		x10, ELR_EL1
++	tst		x10, #3
++	b.ne	Lsw_pac_el0_fallback
++	tbnz	x10, #55, Lsw_pac_el0_fallback
++
++	/* Translate EL0 PC via AT S1E0R; fall back on translation/permission fault. */
++	at		s1e0r, x10
++	isb
++	mrs		x11, PAR_EL1
++	tbnz	x11, #0, Lsw_pac_el0_fallback
++	and		x11, x11, #0x0000FFFFFFFFF000	// PA[47:12]
++	bfxil	x11, x10, #0, #12				// PA[11:0] = ELR_EL1[11:0]
++
++	/* Resolve PA -> kernel physmap VA via ptov_table (sorted largest-first). */
++	adrp	x12, EXT(ptov_table)@page
++	add		x12, x12, EXT(ptov_table)@pageoff
++#if HAS_MTE
++	mov		w15, #9
++#else
++	mov		w15, #8
++#endif
++1:
++	ldr		x14, [x12, #16]					// entry.len
++	cbz		x14, Lsw_pac_el0_fallback
++	ldr		x13, [x12, #0]					// entry.pa
++	sub		x13, x11, x13					// offset = pa - entry.pa
++	cmp		x13, x14						// unsigned: offset < entry.len?
++	b.lo	2f
++	add		x12, x12, #24					// sizeof(ptov_table_entry)
++	subs	w15, w15, #1
++	b.ne	1b
++	b		Lsw_pac_el0_fallback
++2:
++	ldr		x14, [x12, #8]					// entry.va
++	add		x11, x14, x13					// kva = entry.va + offset
++	ldr		w9, [x11]						// w9 = faulting EL0 instruction
++
++	/* 1. RETAA (0xD65F0BFF) / RETAB (0xD65F0FFF) - hottest EL0 PAC op */
++	movz	w11, #0xD65F, lsl #16
++	movk	w11, #0x0BFF
++	cmp		w9, w11
++	b.eq	1f
++	movk	w11, #0x0FFF
++	cmp		w9, w11
++	b.ne	Lsw_pac_el0_chk_1src
++1:
++	ldr		x12, [sp, #0x0F0]				// lr
++	tbz		x12, #55, 2f
++	orr		x12, x12, #0xFF00000000000000
++	b		Lsw_pac_el0_set_pc
++2:
++	and		x12, x12, #0x00007FFFFFFFFFFF	// T0SZ_USER=17 (47-bit user VA)
++	b		Lsw_pac_el0_set_pc
++
++Lsw_pac_el0_chk_1src:
++	/* 2. PAC{I,D}{A,B}, AUT{I,D}{A,B}, PAC*Z, AUT*Z, XPAC{I,D} */
++	movz	w11, #0xDAC1, lsl #16
++	movz	w12, #0xFFFF, lsl #16
++	movk	w12, #0x8000
++	and		w13, w9, w12
++	cmp		w13, w11
++	b.ne	Lsw_pac_el0_chk_bra
++	ubfx	w11, w9, #10, #5				// op = bits[14:10]
++	cmp		w11, #0x11
++	b.hi	Lsw_pac_el0_chk_bra
++	cmp		w11, #0x08
++	b.lo	1f
++	ubfx	w12, w9, #5, #5					// Rn must be 31 for PAC*Z/AUT*Z/XPAC*
++	cmp		w12, #31
++	b.ne	Lsw_pac_el0_chk_bra
++1:
++	and		w12, w9, #0x1F					// rd
++	cmp		w12, #31
++	b.eq	Lsw_pac_el0_adv4
++	ldr		x13, [sp, x12, lsl #3]
++	/* Data-key ops: op in {2,3,6,7,10,11,14,15,17}; I-key otherwise */
++	cmp		w11, #0x10
++	b.lo	2f
++	tst		w11, #1							// XPACI (0x10) vs XPACD (0x11)
++	b.ne	3f
++	b		4f
++2:
++	tst		w11, #2							// bit 1 selects data key for op < 0x10
++	b.eq	4f
++3:
++	tbz		x13, #55, 31f
++	orr		x13, x13, #0xFF00000000000000
++	b		5f
++31:
++	and		x13, x13, #0xFF007FFFFFFFFFFF	// preserve TBI[63:56], clear PAC[55:47]
++	b		5f
++4:
++	tbz		x13, #55, 41f
++	orr		x13, x13, #0xFF00000000000000
++	b		5f
++41:
++	and		x13, x13, #0x00007FFFFFFFFFFF	// T0SZ_USER=17 (47-bit user VA)
++5:
++	str		x13, [sp, x12, lsl #3]
++	b		Lsw_pac_el0_adv4
++
++Lsw_pac_el0_chk_bra:
++	/* 3. BRAAZ/BRABZ/BLRAAZ/BLRABZ and BRAA/BRAB/BLRAA/BLRAB */
++	movz	w11, #0xFFDF, lsl #16
++	movk	w11, #0xF81F
++	movz	w12, #0xD61F, lsl #16
++	movk	w12, #0x081F
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.eq	1f
++	movk	w11, #0xF800
++	movz	w12, #0xD71F, lsl #16
++	movk	w12, #0x0800
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el0_chk_pacga
++1:
++	ubfx	w11, w9, #5, #5					// rn (31 = XZR)
++	mov		x12, #0
++	cmp		w11, #31
++	b.eq	2f
++	ldr		x12, [sp, x11, lsl #3]
++	tbz		x12, #55, 11f
++	orr		x12, x12, #0xFF00000000000000
++	b		2f
++11:
++	and		x12, x12, #0x00007FFFFFFFFFFF
++2:
++	tbz		w9, #21, Lsw_pac_el0_set_pc		// bit 21 = 1 for BLRA*
++	add		x13, x10, #4
++	str		x13, [sp, #0x0F0]				// lr = pc + 4
++	b		Lsw_pac_el0_set_pc
++
++Lsw_pac_el0_chk_pacga:
++	/* 4. PACGA Xd, Xn, Xm : (insn & 0xFFE0FC00) == 0x9AC03000 */
++	movz	w11, #0xFFE0, lsl #16
++	movk	w11, #0xFC00
++	movz	w12, #0x9AC0, lsl #16
++	movk	w12, #0x3000
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el0_chk_v83
++	and		w12, w9, #0x1F					// rd
++	cmp		w12, #31
++	b.eq	Lsw_pac_el0_adv4
++	ubfx	w11, w9, #5, #5					// rn (31 = XZR)
++	mov		x13, #0
++	cmp		w11, #31
++	b.eq	1f
++	ldr		x13, [sp, x11, lsl #3]
++1:
++	ubfx	w11, w9, #16, #5				// rm (31 = SP_EL0, stored at slot 31)
++	ldr		x14, [sp, x11, lsl #3]
++	eor		x15, x13, x14
++	eor		x15, x15, x14, lsl #32
++	add		x15, x15, x15, lsl #17
++	eor		x15, x15, x15, ror #29
++	eor		x15, x15, x14, lsr #3
++	and		x15, x15, #0xffffffff00000000
++	str		x15, [sp, x12, lsl #3]
++	b		Lsw_pac_el0_adv4
++
++Lsw_pac_el0_chk_v83:
++	/* 5. MSR DIT, #imm : (insn & 0xFFFFF0FF) == 0xD503405F -> NOP */
++	movz	w11, #0xFFFF, lsl #16
++	movk	w11, #0xF0FF
++	movz	w12, #0xD503, lsl #16
++	movk	w12, #0x405F
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.eq	Lsw_pac_el0_adv4
++
++	/* 6. SB (0xD50330FF) -> dsb sy; isb */
++	movz	w12, #0xD503, lsl #16
++	movk	w12, #0x30FF
++	cmp		w9, w12
++	b.ne	Lsw_pac_el0_chk_dit
++	dsb		sy
++	isb
++	b		Lsw_pac_el0_adv4
++
++Lsw_pac_el0_chk_dit:
++	/* 7. MRS/MSR Xt, DIT (0xD51B42A0/0xD53B42A0) -> RAZ/WI */
++	movz	w11, #0xFFDF, lsl #16
++	movk	w11, #0xFFE0
++	movz	w12, #0xD51B, lsl #16
++	movk	w12, #0x42A0
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el0_fallback
++	tbz		w9, #21, Lsw_pac_el0_adv4		// bit 21 = 0 for MSR (WI)
++	and		w12, w9, #0x1F					// rt
++	cmp		w12, #31
++	b.eq	Lsw_pac_el0_adv4
++	str		xzr, [sp, x12, lsl #3]
++
++Lsw_pac_el0_adv4:
++	add		x12, x10, #4
++Lsw_pac_el0_set_pc:
++	msr		ELR_EL1, x12
++	ldr		x30, [sp, #0x0F0]
++	ldp		x28, x29, [sp, #0x0E0]
++	ldp		x26, x27, [sp, #0x0D0]
++	ldp		x24, x25, [sp, #0x0C0]
++	ldp		x22, x23, [sp, #0x0B0]
++	ldp		x20, x21, [sp, #0x0A0]
++	ldp		x18, x19, [sp, #0x090]
++	ldp		x16, x17, [sp, #0x080]
++	ldp		x14, x15, [sp, #0x070]
++	ldp		x12, x13, [sp, #0x060]
++	ldp		x10, x11, [sp, #0x050]
++	ldp		x8, x9, [sp, #0x040]
++	ldp		x6, x7, [sp, #0x030]
++	ldp		x4, x5, [sp, #0x020]
++	ldp		x2, x3, [sp, #0x010]
++	ldp		x0, x1, [sp, #0x000]
++	add		sp, sp, #256
++	eret
++	dsb		nsh
++	isb
++
++Lsw_pac_el0_fallback:
++	ldr		x30, [sp, #0x0F0]
++	ldp		x28, x29, [sp, #0x0E0]
++	ldp		x26, x27, [sp, #0x0D0]
++	ldp		x24, x25, [sp, #0x0C0]
++	ldp		x22, x23, [sp, #0x0B0]
++	ldp		x20, x21, [sp, #0x0A0]
++	ldp		x18, x19, [sp, #0x090]
++	ldp		x16, x17, [sp, #0x080]
++	ldp		x14, x15, [sp, #0x070]
++	ldp		x12, x13, [sp, #0x060]
++	ldp		x10, x11, [sp, #0x050]
++	ldp		x8, x9, [sp, #0x040]
++	ldp		x6, x7, [sp, #0x030]
++	ldp		x4, x5, [sp, #0x020]
++	ldp		x2, x3, [sp, #0x010]
++	ldp		x0, x1, [sp, #0x000]
++	add		sp, sp, #256
++	b		Lel0_sync_sw_pac_fallback
++#endif /* !__ARM_KERNEL_PROTECT__ */
++#endif /* HAS_SOFT_PAC */
+diff --git a/osfmk/arm64/machine_routines_asm.h b/osfmk/arm64/machine_routines_asm.h
+index 89b0e4c..f1d2a7e 100644
+--- a/osfmk/arm64/machine_routines_asm.h
++++ b/osfmk/arm64/machine_routines_asm.h
+@@ -130,7 +130,7 @@
+  * diversifier (input): The diversifier constant to blend with \address.
+  */
+ .macro AUTDA_DIVERSIFIED value, address, diversifier
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && !HAS_SOFT_PAC
+ 	/* Blend */
+ 	movk		\address, \diversifier, lsl #48
+ 	autda		\value, \address
+@@ -142,6 +142,14 @@
+ 	brk		#BRK_AUTDA_FAILURE
+ Lautda_ok_\@:
+ #endif /* !__ARM_ARCH_8_6__ */
++#elif __has_feature(ptrauth_calls) && HAS_SOFT_PAC
++	/* Canonicalize data pointer without trapping on ARMv8.2 (preserves ELR_EL1/ESR_EL1). */
++	tbz		\value, #55, Lautda_sw_user_\@
++	orr		\value, \value, #0xFF00000000000000
++	b		Lautda_sw_done_\@
++Lautda_sw_user_\@:
++	and		\value, \value, #0xFF00FFFFFFFFFFFF
++Lautda_sw_done_\@:
+ #endif /* __has_feature(ptrauth_calls) */
+ .endmacro
+ 
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 4aa57b7..af2fcd0 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -107,7 +107,7 @@ Lcre_start_\@:
+ 	.globl EXT(ml_enable_user_jop_key)
+ LEXT(ml_enable_user_jop_key)
+ 	ARM64_PROLOG
+-#if HAS_NATIVE_PAC
++#if HAS_NATIVE_PAC || HAS_SOFT_PAC
+ 	/* The kernel and every process share one key set; nothing to switch. */
+ 	mov		x0, #0
+ 	ret
+@@ -129,7 +129,7 @@ LEXT(ml_enable_user_jop_key)
+ 	.globl EXT(ml_disable_user_jop_key)
+ LEXT(ml_disable_user_jop_key)
+ 	ARM64_PROLOG
+-#if HAS_NATIVE_PAC
++#if HAS_NATIVE_PAC || HAS_SOFT_PAC
+ 	ret
+ #endif /* HAS_NATIVE_PAC */
+ #if HAS_PARAVIRTUALIZED_PAC
+@@ -1794,6 +1794,21 @@ LEXT(monitor_call)
+ #endif
+ 
+ #ifdef HAS_APPLE_PAC
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++/*
++ * Deterministic software stand-in for ARMv8.3 PACGA (upper 32 bits result,
++ * lower 32 bits zero). Uses no scratch registers beyond \dst.
++ */
++.macro SW_PACGA dst, rn, rm
++	eor		\dst, \rn, \rm
++	eor		\dst, \dst, \rm, lsl #32
++	add		\dst, \dst, \dst, lsl #17
++	eor		\dst, \dst, \dst, ror #29
++	eor		\dst, \dst, \rm, lsr #3
++	and		\dst, \dst, #0xffffffff00000000
++.endm
++#endif /* HAS_SOFT_PAC */
++
+ /*
+  * COMPUTE_THREAD_STATE_HASH
+  *
+@@ -1821,7 +1836,11 @@ LEXT(monitor_call)
+ 	 */
+ 	lsl		x17, x0, #4
+ 	orr		x17, x17, PACGA_TAG_THREAD
++#if HAS_SOFT_PAC
++	SW_PACGA	x17, x17, x1
++#else
+ 	pacga	x17, x17, x1				/* pc hash = hash(context, pc) */
++#endif
+ 
+ 	/*
+ 	 * pacga puts the result in the upper half of x1. We use the lower half
+@@ -1840,16 +1859,32 @@ LEXT(monitor_call)
+ 
+ 
+ 	bfxil	x17, x1, #0, #32
++#if HAS_SOFT_PAC
++	SW_PACGA	x17, x17, x2
++#else
+ 	pacga	x17, x17, x2				/* SPSR(x2) hash (gkey + pc hash) */
++#endif
+ 
+ 	bfxil   x17, x1, #0, #32			/* add binding state */
++#if HAS_SOFT_PAC
++	SW_PACGA	x17, x17, x3
++#else
+ 	pacga	x17, x17, x3				/* LR(x3) Hash (gkey + spsr hash) */
++#endif
+ 
+ 	bfxil   x17, x1, #0, #32			/* add binding state */
++#if HAS_SOFT_PAC
++	SW_PACGA	x17, x17, x4
++#else
+ 	pacga	x17, x17, x4				/* X16(x4) hash (gkey + lr hash) */
++#endif
+ 
+ 	bfxil   x17, x1, #0, #32			/* add binding state */
++#if HAS_SOFT_PAC
++	SW_PACGA	x1, x17, x5
++#else
+ 	pacga	x1, x17, x5					/* X17(x5) hash (gkey + x16 hash) */
++#endif
+ .endm
+ 
+ /*
+@@ -2051,12 +2086,21 @@ LEXT(fill32_nt)
+ LEXT(ml_addrperm_pacga)
+ 	ARM64_PROLOG
+ 	mov    w17, #PACGA_TAG_ADDRPERM
++#if HAS_SOFT_PAC
++	SW_PACGA	x16, x17, x0
++#else
+ 	pacga  x16, x17, x0
++#endif
+ 	/* Force the output to not be NULL, so debug can tell them apart */
+ 	orr    x16, x16, #0x1
+ 	mov    w17, #(0x10 | PACGA_TAG_ADDRPERM)
+ 	/* pacga puts the output in the top 32bits */
++#if HAS_SOFT_PAC
++	mov		x1, x0
++	SW_PACGA	x0, x17, x1
++#else
+ 	pacga  x0, x17, x0
++#endif
+ 	/* combine the two outputs into a 64bit value, with lowest bit set to 1 */
+ 	orr    x0, x16, x0, lsr #32
+ 	ret
+@@ -2084,16 +2128,28 @@ LEXT(ptrauth_utils_sign_blob_generic)
+ 	// x16 is used to accumulate the signature because it is interrupt-safe
+ 	lsl		x16, x16, 4
+ 	orr		x16, x16, PACGA_TAG_BLOB
++#if HAS_SOFT_PAC
++	SW_PACGA	x16, x16, x1
++#else
+ 	pacga	x16, x16, x1		// Mix in the data length. This helps distinguish e.g. a signature of 2 zeros from a signature of 3 zeros.
++#endif
+ 	orr		x16, x16, PACGA_TAG_BLOB
++#if HAS_SOFT_PAC
++	SW_PACGA	x16, x16, x17
++#else
+ 	pacga	x16, x16, x17		// Mix in the diversifier
++#endif
+ 	cbz		x10, Lsmall_size	// Handle the case of < 8 bytes
+ 
+ 	// Handle as many full 64-bit words as possible first.
+ Lloop_rounds:
+ 	ldr		x17, [x0], #0x8		// Load the next full 64-bit value
+ 	orr		x16, x16, PACGA_TAG_BLOB
++#if HAS_SOFT_PAC
++	SW_PACGA	x16, x16, x17
++#else
+ 	pacga	x16, x16, x17		// Mix in the next 8 bytes of data
++#endif
+ 	subs	x10, x10, #0x1
+ 	b.ne	Lloop_rounds
+ 	cbz		x9, Lepilogue_cookie	// If there are no trailing bytes, skip to the epilogue
+@@ -2118,12 +2174,20 @@ Lloop_ntrailing:
+ 	cmp		x9, x10				// Check if we're done with all bytes
+ 	b.ne	Lloop_ntrailing
+ 	orr		x16, x16, PACGA_TAG_BLOB
++#if HAS_SOFT_PAC
++	SW_PACGA	x16, x16, x17
++#else
+ 	pacga	x16, x16, x17		// Mix in the accumulated trailing bytes
++#endif
+ 
+ Lepilogue_cookie:
+ 	mov		w17, #0x9a2d		// Epilogue cookie: ptrauth_string_discriminator("ptrauth_utils_sign_blob_generic-epilogue") | 0x01
+ 	orr		x16, x16, PACGA_TAG_BLOB
++#if HAS_SOFT_PAC
++	SW_PACGA	x0, x16, x17
++#else
+ 	pacga	x0, x16, x17		// Mix in the epilogue cookie
++#endif
+ 
+ Lsign_ret:
+ 	POP_FRAME
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 51fdc9d..d2d0a35 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -738,9 +738,9 @@
+ #define SCTLR_EOS_DEFAULT         (SCTLR_EOS)
+ #endif
+ 
+-#if   HAS_APPLE_PAC
++#if HAS_APPLE_PAC && !HAS_SOFT_PAC
+ #define SCTLR_PAC_KEYS_DEFAULT  SCTLR_PAC_KEYS_ENABLED
+-#else /* !HAS_APPLE_PAC */
++#else /* !HAS_APPLE_PAC || HAS_SOFT_PAC */
+ #define SCTLR_PAC_KEYS_DEFAULT  0
+ #endif
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c61d7c2..bd5807d 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1276,6 +1276,349 @@ handle_uncategorized(arm_saved_state_t *state)
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+ 
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++	/*
++	 * ARMv8.2 Software PAC Trap-and-Emulate Engine (SM8150 / Kryo 485).
++	 * Hint-space PAC instructions execute as native NOPs; non-hint PAC
++	 * instructions trap here (ESR_EC_UNCATEGORIZED) for EL0 (EL1 uses the
++	 * recursion-free pure-assembly fast-path in locore.s).
++	 *
++	 * IMPORTANT (HAS_APPLE_PAC): pc, cpsr, lr, x16, and x17 are covered by
++	 * ss_64.jophash. Stage any updates to pc/lr/x16/x17 and commit via
++	 * MANIPULATE_SIGNED_THREAD_STATE() so ml_check_signed_state() on
++	 * exception_return never panics with JOP Hash Mismatch Detected.
++	 */
++	if (is_saved_state64(state)) {
++		arm_saved_state64_t *ss64 = saved_state64(state);
++		uint64_t pc = ss64->pc;
++		uint64_t new_pc = pc + 4;
++		uint32_t new_cpsr = ss64->cpsr;
++		bool write_cpsr = false;
++		uint64_t new_lr = ss64->lr;
++		uint64_t new_x16 = ss64->x[16];
++		uint64_t new_x17 = ss64->x[17];
++		bool is_kern = PSR64_IS_KERNEL(get_saved_state_cpsr(state));
++		uint32_t insn = instr;
++		bool handled = false;
++
++#define SW_PAC_CANON_INST(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0x00FFFFFFFFFFFFFFULL))
++#define SW_PAC_CANON_DATA(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0xFF00FFFFFFFFFFFFULL))
++#define SW_PAC_GET(r, sp_ok) ((r) == 31 ? ((sp_ok) ? ss64->sp : 0ULL) : ((r) == 29 ? ss64->fp : ((r) == 30 ? ss64->lr : ss64->x[(r)])))
++#define SW_PAC_SET(r, val, sp_ok) do { \
++	uint64_t _v = (val); \
++	if ((r) == 31) { if (sp_ok) ss64->sp = _v; } \
++	else if ((r) == 29) ss64->fp = _v; \
++	else if ((r) == 30) new_lr = _v; \
++	else if ((r) == 16) new_x16 = _v; \
++	else if ((r) == 17) new_x17 = _v; \
++	else ss64->x[(r)] = _v; \
++} while (0)
++
++		/* 1. PAC{I,D}{A,B}, AUT{I,D}{A,B}, PAC*Z, AUT*Z, XPAC{I,D} */
++		if ((insn & 0xFFFF8000U) == 0xDAC10000U) {
++			unsigned int op = (insn >> 10) & 0x1FU;
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			if (op <= 0x11U && (op < 0x08U || rn == 31U)) {
++				unsigned int rd = insn & 0x1FU;
++				bool is_data = (op >= 0x10U) ? ((op & 1U) != 0) : ((op & 2U) != 0);
++				uint64_t v = SW_PAC_GET(rd, false);
++				SW_PAC_SET(rd, is_data ? SW_PAC_CANON_DATA(v) : SW_PAC_CANON_INST(v), false);
++				handled = true;
++			}
++		}
++		/* 2. PACGA Xd, Xn, Xm (identical mix to SW_PACGA in locore.s / machine_routines_asm.s) */
++		else if ((insn & 0xFFE0FC00U) == 0x9AC03000U) {
++			unsigned int rd = insn & 0x1FU;
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			unsigned int rm = (insn >> 16) & 0x1FU;
++			uint64_t xn = SW_PAC_GET(rn, false);
++			uint64_t xm = SW_PAC_GET(rm, true);
++			uint64_t h = xn ^ xm;
++			h ^= (xm << 32);
++			h += (h << 17);
++			h ^= (h >> 29) | (h << 35);
++			h ^= (xm >> 3);
++			SW_PAC_SET(rd, h & 0xFFFFFFFF00000000ULL, false);
++			handled = true;
++		}
++		/* 3. RETAA / RETAB */
++		else if (insn == 0xD65F0BFFU || insn == 0xD65F0FFFU) {
++			new_pc = SW_PAC_CANON_INST(ss64->lr);
++			handled = true;
++		}
++		/* 4. BRAA* / BLRAA* / BRAB* / BLRAB* */
++		else if (((insn & 0xFFDFF81FU) == 0xD61F081FU) || ((insn & 0xFFDFF800U) == 0xD71F0800U)) {
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			bool is_link = ((insn >> 21) & 1U) != 0;
++			uint64_t target = SW_PAC_CANON_INST(SW_PAC_GET(rn, false));
++			if (is_link) {
++				new_lr = pc + 4;
++			}
++			new_pc = target;
++			handled = true;
++		}
++		/* 5. LDRAA / LDRAB */
++		else if ((insn & 0xFF200400U) == 0xF8200400U) {
++			unsigned int rt = insn & 0x1FU;
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			bool wback = ((insn >> 11) & 1U) != 0;
++			int64_t imm10 = (int64_t)(((insn >> 12) & 0x1FFU) | (((insn >> 22) & 1U) << 9));
++			if (imm10 & 0x200) {
++				imm10 -= 0x400;
++			}
++			uint64_t base = SW_PAC_CANON_DATA(SW_PAC_GET(rn, true));
++			uint64_t addr = base + (uint64_t)(imm10 << 3);
++			uint64_t val = 0;
++			int err = is_kern ?
++			    copyin_kern((vm_offset_t)addr, (char *)&val, sizeof(val)) :
++			    copyin((user_addr_t)addr, (char *)&val, sizeof(val));
++			if (err == 0) {
++				if (wback) {
++					SW_PAC_SET(rn, addr, true);
++				}
++				SW_PAC_SET(rt, val, false);
++				handled = true;
++			}
++		}
++		/* 6. MSR DIT, #imm -> NOP */
++		else if ((insn & 0xFFFFF0FFU) == 0xD503405FU) {
++			handled = true;
++		}
++		/* 7. SB (0xD50330FF) -> dsb sy; isb */
++		else if (insn == 0xD50330FFU) {
++			__asm__ volatile("dsb sy; isb" ::: "memory");
++			handled = true;
++		}
++		/* 8. MRS/MSR Xt, DIT & S3_5_C15_C2_6 -> RAZ/WI */
++		else if (((insn & 0xFFDFFFE0U) == 0xD51B42A0U) ||
++		    (is_kern && (insn & 0xFFDFFFE0U) == 0xD51DF2C0U)) {
++			if ((insn & 0x00200000U) != 0) {
++				SW_PAC_SET(insn & 0x1FU, 0ULL, false);
++			}
++			handled = true;
++		}
++		/* 9. MRS Xt, APIA/APIB/APDA/APDB/APGA Key EL1 -> RAZ */
++		else if (is_kern &&
++		    (((insn & 0xFFFFFF80U) == 0xD5382100U) ||
++		     ((insn & 0xFFFFFF80U) == 0xD5382200U) ||
++		     ((insn & 0xFFFFFFC0U) == 0xD5382300U))) {
++			SW_PAC_SET(insn & 0x1FU, 0ULL, false);
++			handled = true;
++		}
++		/* 10. FEAT_SHA3 EOR3.16B / BCAX.16B */
++		else if ((insn & 0xFFC08000U) == 0xCE000000U) {
++			extern int arm82_sw_emul_eor3_bcax(uint32_t);
++			if (arm82_sw_emul_eor3_bcax(insn)) {
++				handled = true;
++			}
++		}
++		/* 11. FEAT_LRCPC2 LDAPUR* / STLUR* (ARMv8.4-RCPC unscaled load-acquire / store-release) */
++		else if ((insn & 0x3F200C00U) == 0x19000000U) {
++			unsigned int size = (insn >> 30) & 0x3U;
++			unsigned int opc = (insn >> 22) & 0x3U;
++			bool valid = (opc == 0U || opc == 1U ||
++			    (opc == 2U && size <= 2U) || (opc == 3U && size <= 1U));
++			if (valid) {
++				unsigned int rt = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				int64_t imm9 = (int64_t)((insn >> 12) & 0x1FFU);
++				if (imm9 & 0x100) {
++					imm9 -= 0x200;
++				}
++				uint64_t addr = SW_PAC_GET(rn, true) + (uint64_t)imm9;
++				size_t nbytes = (size_t)1U << size;
++				int err;
++				if (opc == 0U) {
++					/* STLURB / STLURH / STLUR */
++					uint64_t val = SW_PAC_GET(rt, false);
++					__asm__ volatile("dmb ish" ::: "memory");
++					err = is_kern ?
++					    copyout_kern((const char *)&val, (user_addr_t)addr, nbytes) :
++					    copyout((const char *)&val, (user_addr_t)addr, nbytes);
++				} else {
++					/* LDAPURB / LDAPURH / LDAPUR / LDAPURSB / LDAPURSH / LDAPURSW */
++					uint64_t val = 0;
++					err = is_kern ?
++					    copyin_kern((vm_offset_t)addr, (char *)&val, nbytes) :
++					    copyin((user_addr_t)addr, (char *)&val, nbytes);
++					if (err == 0) {
++						__asm__ volatile("dmb ish" ::: "memory");
++						if (opc == 2U) {
++							if (size == 0U) {
++								val = (uint64_t)(int64_t)(int8_t)val;
++							} else if (size == 1U) {
++								val = (uint64_t)(int64_t)(int16_t)val;
++							} else {
++								val = (uint64_t)(int64_t)(int32_t)val;
++							}
++						} else if (opc == 3U) {
++							if (size == 0U) {
++								val = (uint64_t)(uint32_t)(int32_t)(int8_t)val;
++							} else {
++								val = (uint64_t)(uint32_t)(int32_t)(int16_t)val;
++							}
++						}
++						SW_PAC_SET(rt, val, false);
++					}
++				}
++				if (err == 0) {
++					handled = true;
++				} else if (!is_kern) {
++					exception = EXC_BAD_ACCESS;
++					codes[0] = KERN_INVALID_ADDRESS;
++					codes[1] = addr;
++					exception_triage(exception, codes, numcodes);
++					__builtin_unreachable();
++				}
++			}
++		}
++		/* 12. FEAT_JSCVT FJCVTZS Wd, Dn (ARMv8.3-A JavaScript double -> int32) */
++		else if ((insn & 0xFFFFFC00U) == 0x1E7E0000U) {
++			extern int arm82_sw_read_dreg(unsigned int, uint64_t *);
++			unsigned int rd = insn & 0x1FU;
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			uint64_t bits = 0ULL;
++			if (arm82_sw_read_dreg(rn, &bits)) {
++				bool sign = (bits >> 63) != 0ULL;
++				uint32_t exp = (uint32_t)((bits >> 52) & 0x7FFU);
++				uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
++				uint32_t res = 0U;
++				bool exact = false;
++				if (exp == 0U) {
++					/* +0.0 -> res=0, Z=1; -0.0 or subnormal -> res=0, Z=0 */
++					exact = (!sign && frac == 0ULL);
++				} else if (exp != 0x7FFU) {
++					int32_t e = (int32_t)exp - 1023;
++					if (e >= 0 && e < 84) {
++						uint64_t sig = (1ULL << 52) | frac;
++						uint64_t mag = 0ULL;
++						bool has_frac = false;
++						if (e <= 52) {
++							uint32_t shift = (uint32_t)(52 - e);
++							mag = sig >> shift;
++							has_frac = (shift > 0U) && ((sig & ((1ULL << shift) - 1ULL)) != 0ULL);
++						} else {
++							mag = sig << (uint32_t)(e - 52);
++						}
++						res = sign ? (uint32_t)(0ULL - mag) : (uint32_t)mag;
++						exact = !has_frac && (e <= 31) &&
++						    (sign ? (mag <= 0x80000000ULL) : (mag <= 0x7FFFFFFFULL));
++					}
++				}
++				SW_PAC_SET(rd, (uint64_t)res, false);
++				new_cpsr = (ss64->cpsr & ~0xF0000000U) | (exact ? 0x40000000U : 0U);
++				write_cpsr = true;
++				handled = true;
++			}
++		}
++		/* 13. FEAT_FlagM / FEAT_FlagM2 (CFINV, AXFLAG, XAFLAG, SETF8/16, RMIF) */
++		else if (insn == 0xD500401FU) {
++			/* CFINV: invert PSTATE.C */
++			new_cpsr = ss64->cpsr ^ 0x20000000U;
++			write_cpsr = true;
++			handled = true;
++		} else if (insn == 0xD500405FU) {
++			/* AXFLAG */
++			bool z = ((ss64->cpsr >> 30) & 1U) != 0;
++			bool c = ((ss64->cpsr >> 29) & 1U) != 0;
++			bool v = ((ss64->cpsr >> 28) & 1U) != 0;
++			uint32_t nzcv = ((z || v) ? 0x40000000U : 0U) |
++			    ((c && !v) ? 0x20000000U : 0U);
++			new_cpsr = (ss64->cpsr & ~0xF0000000U) | nzcv;
++			write_cpsr = true;
++			handled = true;
++		} else if (insn == 0xD500403FU) {
++			/* XAFLAG */
++			bool z = ((ss64->cpsr >> 30) & 1U) != 0;
++			bool c = ((ss64->cpsr >> 29) & 1U) != 0;
++			uint32_t nzcv = ((!c && !z) ? 0x80000000U : 0U) |
++			    ((z && c) ? 0x40000000U : 0U) |
++			    ((c || z) ? 0x20000000U : 0U) |
++			    ((!c && z) ? 0x10000000U : 0U);
++			new_cpsr = (ss64->cpsr & ~0xF0000000U) | nzcv;
++			write_cpsr = true;
++			handled = true;
++		} else if ((insn & 0xFFFFBC1FU) == 0x3A00080DU) {
++			/* SETF8 Wn / SETF16 Wn */
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			uint32_t v = (uint32_t)SW_PAC_GET(rn, false);
++			bool is16 = ((insn >> 14) & 1U) != 0;
++			uint32_t msb = is16 ? 15U : 7U;
++			uint32_t low = is16 ? (v & 0xFFFFU) : (v & 0xFFU);
++			bool n_flag = ((v >> msb) & 1U) != 0;
++			bool z_flag = (low == 0U);
++			bool v_flag = (((v >> (msb + 1U)) ^ (v >> msb)) & 1U) != 0;
++			new_cpsr = (ss64->cpsr & ~0xD0000000U) |
++			    (n_flag ? 0x80000000U : 0U) |
++			    (z_flag ? 0x40000000U : 0U) |
++			    (v_flag ? 0x10000000U : 0U);
++			write_cpsr = true;
++			handled = true;
++		} else if ((insn & 0xFFE07C10U) == 0xBA000400U) {
++			/* RMIF Xn, #shift, #mask */
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			unsigned int shift = (insn >> 15) & 0x3FU;
++			uint32_t mask = insn & 0xFU;
++			uint64_t val = SW_PAC_GET(rn, false);
++			uint64_t rot = (shift == 0U) ? val : ((val >> shift) | (val << (64U - shift)));
++			uint32_t new_bits = (uint32_t)(rot & 0xFU) & mask;
++			new_cpsr = (ss64->cpsr & ~(mask << 28)) | (new_bits << 28);
++			write_cpsr = true;
++			handled = true;
++		}
++
++		if (handled) {
++#if defined(HAS_APPLE_PAC)
++			if (write_cpsr) {
++				MANIPULATE_SIGNED_THREAD_STATE(state,
++				    "mov	x1, %[new_pc]			\n"
++				    "mov	w2, %w[new_cpsr]		\n"
++				    "mov	x3, %[new_lr]			\n"
++				    "mov	x4, %[new_x16]			\n"
++				    "mov	x5, %[new_x17]			\n"
++				    "str	x1, [x0, %[SS64_PC]]		\n"
++				    "str	w2, [x0, %[SS64_CPSR]]		\n"
++				    "str	x3, [x0, %[SS64_LR]]		\n"
++				    "stp	x4, x5, [x0, %[SS64_X16]]	\n",
++				    [new_pc] "r"(new_pc),
++				    [new_cpsr] "r"(new_cpsr),
++				    [new_lr] "r"(new_lr),
++				    [new_x16] "r"(new_x16),
++				    [new_x17] "r"(new_x17)
++				    );
++			} else {
++				MANIPULATE_SIGNED_THREAD_STATE(state,
++				    "mov	x1, %[new_pc]			\n"
++				    "mov	x3, %[new_lr]			\n"
++				    "mov	x4, %[new_x16]			\n"
++				    "mov	x5, %[new_x17]			\n"
++				    "str	x1, [x0, %[SS64_PC]]		\n"
++				    "str	x3, [x0, %[SS64_LR]]		\n"
++				    "stp	x4, x5, [x0, %[SS64_X16]]	\n",
++				    [new_pc] "r"(new_pc),
++				    [new_lr] "r"(new_lr),
++				    [new_x16] "r"(new_x16),
++				    [new_x17] "r"(new_x17)
++				    );
++			}
++#else
++			ss64->pc = new_pc;
++			if (write_cpsr) {
++				ss64->cpsr = new_cpsr;
++			}
++			ss64->lr = new_lr;
++			ss64->x[16] = new_x16;
++			ss64->x[17] = new_x17;
++#endif /* HAS_APPLE_PAC */
++			return;
++		}
++#undef SW_PAC_CANON_INST
++#undef SW_PAC_CANON_DATA
++#undef SW_PAC_GET
++#undef SW_PAC_SET
++	}
++#endif /* HAS_SOFT_PAC */
++
+ #if CONFIG_DTRACE
+ 
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 015fe98..fa385b7 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -28,8 +28,10 @@
+  * architectural key registers (see HAS_NATIVE_PAC in arm64/pac_asm.h).
+  */
+ #if defined(__arm64e__)
++/* ARMv8.2 (Qualcomm SM8150 / Kryo 485) lacks FEAT_PAuth hardware. */
+ #define HAS_APPLE_PAC             1
+-#define HAS_NATIVE_PAC            1
++#define HAS_NATIVE_PAC            0
++#define HAS_SOFT_PAC              1
+ #endif
+ 
+ #ifndef ASSEMBLER

@@ -1,0 +1,39 @@
+Silence harmless DYLD shared region unnest printf spam on Xiaomi Pad 5 (nabu).
+
+On 4K-page macOS 27.3, every xpcproxy spawn triggers log_unnest_badness(),
+printing hundreds of "triggered unnest of range ... While not abnormal for
+debuggers..." lines per boot and contending on the kernel console lock and
+ramoops RS(255,239) ECC writer.
+
+Default shared_region_unnest_logging to 0 (quiet), while still allowing
+opt-in via the unnest-log=1 boot-arg or sysctl vm.shared_region_unnest_logging=1.
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 1111111..2222222 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -749,7 +749,7 @@
+  * 2	- unthrottled logging of unexpected unnesting events
+  * 3+	- unthrottled logging of all unnesting events
+  */
+-int shared_region_unnest_logging = 1;
++int shared_region_unnest_logging = 0;
+ 
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");
+@@ -827,6 +827,16 @@ log_unnest_badness(
+ {
+ 	struct timeval  tv;
+ 
++	static int unnest_arg_checked = 0;
++	if (!unnest_arg_checked) {
++		extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++		uint32_t unnest_log = 0;
++		if (PE_parse_boot_argn("unnest-log", &unnest_log, sizeof(unnest_log)) && unnest_log) {
++			shared_region_unnest_logging = (int)unnest_log;
++		}
++		unnest_arg_checked = 1;
++	}
++
+ 	if (shared_region_unnest_logging == 0) {
+ 		return;
+ 	}

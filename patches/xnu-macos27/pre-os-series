@@ -1,0 +1,4 @@
+# Pre-OS compatibility patch required by UniXNU os/patches/xnu/series
+# (patches/xnu-12377/zzz-boot-progress.patch instruments this guarded block).
+# CONFIG_XNU_SHENG_PMGR is off on macOS 27.3 nabu builds, so it compiles out.
+sheng-platform-power.patch

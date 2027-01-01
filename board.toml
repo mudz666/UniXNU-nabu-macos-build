@@ -1,0 +1,273 @@
+schema_version = 2
+
+# Xiaomi Pad 5 (nabu), SM8150 / Adreno 640, running iPadOS 17.7 (21H16, j171ap).
+# Record of truth for the porting state lives in porting.toml.
+
+[board]
+name = "nabu"
+soc = "SM8150"
+soc_source = "sm8150"
+# The 21H16 OS profile is proposed upstream; until it lands in UniXNU/UniXNU
+# profiles/os/, resolve with the profile copied into a local UniXNU checkout.
+os_profile = "ipados-17.7-21H16"
+description = "Xiaomi Pad 5"
+kit = "nabu"
+
+# Canonical upstream catalog ids. Upstream renamed the Native* repositories:
+# NativeUfs->ShengUfs, NativeRamBlock->RamBlock, NativeVirtioBlock->VirtioMmioBlock,
+# NativePrelink->XnuPrelink, NativeKeyStoreEvents->AppleKeyStoreState. The nabu-only
+# components (NabuAdreno, AdrenoMetal fork, metal2vulkan, NabuPlatform, NabuTouch,
+# device) are declared in components.toml pending upstream catalog registration.
+[components]
+include = [
+  "ArmDTPlatform", "ArmCpu", "DarwinBoot", "XnuPrelink",
+  "ShengUfs", "RamBlock", "VirtioMmioBlock",
+  "GopFramebuffer", "AppleKeyStoreState",
+]
+
+[device_tree]
+source = "device:dts/nabu.dts"
+include_dirs = ["soc:dts"]
+
+# [ipsw], [userdata.windows], [kernel.prelink], and the 21H16 ADT identity
+# live under [os_overrides."ipados-17.7-21H16"] below so they never clobber
+# other OS profiles such as macos-27.3-26C5035r.
+
+# iPadOS/macOS windows live in a deliberately unallocated UFS range on LUN0 sda;
+# the GPT userdata entry belongs to Android and is not repartitioned.
+# Combined span: LBA 2739968..5011208 (4096-byte logical blocks).
+[userdata]
+first_lba = 2739968
+last_lba = 5011208
+lba_bytes = 4096
+
+[kernel]
+defconfig = "nabu_ufs_gpu_metal_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8150.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+# Archive producers run in order before the kernel link. The nabu build
+# currently runs these through the project CI pipeline in scripts/; migration
+# to the unixnu resolver entry points is tracked in porting.toml.
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "build-nabu-platform.py ArmDTPlatform",
+  "build-nabu-platform.py ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-nabu-owner-root.py",
+  "build-nabu-virtio.py",
+  "build-nabu-ufs-root.py",
+  "build-nabu-ram-block.py",
+  "build-nabu-legacy-display.py",
+  "build-nabu-adreno.py",
+  "build-nabu-gpu-userprobe.py",
+]
+
+# Boot chain: stock Xiaomi UEFI -> rEFInd -> /EFI/UniXNU/UniXNU.efi menu ->
+# /EFI/UniXNU/Drivers/DarwinBoot.efi loads Payloads/*.macho + .adt +
+# .trustcache + initrd. No Mu-Silicium firmware image is built for this board.
+[firmware]
+config = "nabu"
+# External firmware: stock Xiaomi UEFI plus rEFInd; dsc/fd intentionally empty.
+dsc = ""
+fd = ""
+packages = []
+
+[payload]
+volume = "ESP"
+size_mib = 334
+loader = "firmware"
+title = "Nabu XNU bring-up"
+timeout = 20
+dram_size = 0x140000000
+panic_screen = false
+kernel_args = [
+  "-v", "serial=3", "cpus=8",
+  "nabu-log=1", "nabu-gpu=1",
+  "native-ufs-root=1",
+  "native-ufs-os-lba=2739968", "native-ufs-os-sectors=11718723",
+  "native-ufs-systemos-lba=4204809", "native-ufs-systemos-sectors=6451200",
+  "armcpu-self-ipi=1", "t733-managed-rt-normal=1",
+]
+
+[payload.adt]
+owned_memory_size = "0x40000000"
+cpu_regs = "0,0x100"
+psci_method = "smc"
+packed_data_ramdisk = true
+unique_chip_id = "required"
+
+[os_overrides."ipados-17.7-21H16".ipsw]
+url = "https://updates.cdn-apple.com/2024FallFCS/fullrestores/062-78914/A081E8C4-D00A-4FC5-A650-A42EA1726236/iPad_10.2_17.7_21H16_Restore.ipsw"
+product = "iPad7,11"
+version = "17.7"
+build = "21H16"
+device_class = "j171ap"
+chip_id = 0x8010
+board_id = 0x1C
+security_domain = 1
+fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+[os_overrides."ipados-17.7-21H16".ipsw.sha256]
+"kernelcache.release.ipad7c" = "2c395d03d21129d79f4ad9648fe30b1dd8fc62b17f180b79976604102a4678ba"
+"DeviceTree.j171ap.im4p" = "1d5ce5ee967b98df2b0017931d3a18b77add92f8902b42b12061ab5e21fd0ebb"
+"044-17597-018.dmg.trustcache" = "7640ab0933ba6a9048b6de8cf7e1e0d4806350c5eb2ccb3bc1284b79b1499e2d"
+"044-18090-018.dmg.trustcache" = "381d0eeb39949a4ed9cbca7f89ae3442fa37e9afcaaa5f1314465b43aaa46ea4"
+
+[os_overrides."ipados-17.7-21H16".userdata]
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+]
+
+[os_overrides."ipados-17.7-21H16".kernel.prelink]
+tool = "kits/NativePrelink/emit_prelink.py"
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+kernelcache_sha256 = "f7d1952c7a21633d212eccf288e77444fff0cc86976db5de292f6819c2ffa1b2"
+slide = "-0x1360000"
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff005b70ae0"
+roots = [
+  "com.apple.filesystems.apfs",
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOSurface",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriverSafeBoot",
+  "com.apple.iokit.IOGPUFamily",
+]
+extra_args = ["--storage-bindings", "build/native-ufs/bindings.json"]
+
+[os_overrides."ipados-17.7-21H16".payload.adt]
+chip_id = "8010"
+root_match_volume_uuid = "F577F6BD-3BB9-4864-BBDF-972FC2E94AE3"
+ipad_identity = true
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "nabu_macos_4k_defconfig"
+
+# Phase 2A macOS 27.3 (26C5035r) arm64e 4K-page + ARMv8.2 SW-PAC + SM8150 UFS + owner-root:
+# inherits [ipsw], [kernel.prelink], [userdata.windows], [root], and root_match_volume_uuid
+# directly from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml.
+[os_overrides."macos-27.3-26C5035r".components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "DarwinBoot",
+  "XnuPrelink",
+  "ShengUfs",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "SoftwareAES",
+]
+
+[os_overrides."macos-27.3-26C5035r".kernel]
+defconfig = "nabu_macos_4k_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu-macos27/pre-os-series", "os:patches/xnu/series", "device:patches/xnu-macos27/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "device:scripts/build-nabu-macos27-armcpu.py",
+  "build-libpthread-kernel.py",
+  "device:scripts/build-nabu-macos27-storage.py",
+  "component:AppleKeyStoreState",
+  "device:scripts/build-nabu-legacy-display-27.py --pagesize 4096",
+  "device:scripts/build-nabu-macos27-ethernet.py",
+  "device:scripts/build-nabu-macos27-usb.py",
+  "device:scripts/build-nabu-macos27-peripherals.py",
+  "device:scripts/build-nabu-macos27-modem.py",
+  "device:scripts/build-nabu-macos27-adreno.py",
+]
+
+[os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
+ArmCpu = "device:scripts/build-nabu-macos27-armcpu.py"
+ShengUfs = "device:scripts/build-nabu-macos27-storage.py"
+RamBlock = "device:scripts/build-nabu-macos27-storage.py"
+SoftwareAES = "device:scripts/build-nabu-legacy-display-27.py --pagesize 4096"
+
+[os_overrides."macos-27.3-26C5035r".device_tree]
+source = "device:dts/nabu-macos.dts"
+include_dirs = ["soc:dts"]
+
+[os_overrides."macos-27.3-26C5035r".userdata]
+# Dedicated GPT partition 36 ("nabu_system") on Xiaomi Pad 5 (nabu) 256 GiB UFS LUN0 (/dev/block/sda):
+# 29,097,984 sectors * 4096 B = 119,185,342,464 B (111.0 GiB), holding SHNGROOT v2 (OS + SystemOS + App + .vroot)
+# plus persistent Data store and 1 GiB tail log reserve; leaves Android "userdata" (sda31) and "nabu_esp" (sda35) untouched.
+first_lba = 32709632
+last_lba = 61807615
+lba_bytes = 4096
+
+[os_overrides."macos-27.3-26C5035r".adt.product.string]
+"product-soc-name" = "Snapdragon 860"
+"artwork-display-gamut" = "sRGB"
+"ideal-screen-colorspace" = "sRGB"
+
+[os_overrides."macos-27.3-26C5035r".adt.defaults.u32]
+"sleep-disabled" = 1
+"vmm-present" = 1
+"kern.maxvnodes" = 32768
+
+[os_overrides."macos-27.3-26C5035r".adt.chosen.u32]
+"kernel-ctrr-to-be-enabled" = 0
+
+[os_overrides."macos-27.3-26C5035r".payload]
+size_mib = 256
+dram_size = 0x1c0000000
+root_policies = "{tree}/build/nabu-source-storage/root-policies.bin"
+loader = "payload"
+title = "Nabu macOS 27.3 (GOP + Touch + SM8150 UFS)"
+# Keep QuartzCore in 8-bit BGRA instead of 'RGhA' 16-bit float while vmm-present=1 is set,
+# and clear virtualized bit 0x1000 in IOMFBDisplay::clone_update.
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+]
+kernel_args = [
+  "cpus=8", "smp=1",
+  "nabu-ramoops=0",
+  "kt_fixed_zones=120", "-no_slto_panic",
+  "vm_compression_limit=524288", "cpufreq=3",
+  "use_contiguous_hint=0",
+  "native-source-storage=1", "native-ufs-root=1",
+  "data-persist=2", "no-blank=1",
+  "aks=1", "aks-sls=3", "acm_fastsim=1", "fb-bgra=1", "fb-half=2",
+  "vsync=60", "vsync-fixed=1",
+  "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
+  "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
+  "nabu-touch=1", "nabu-rotate=270",
+  "nabu-usb=1", "nabu-usb-vbus=2",
+  "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
+  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1",
+  "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
+  "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget",
+]
+
+[os_overrides."macos-27.3-26C5035r".payload.adt]
+# T6050 (Mac17,11) identity; root_match_volume_uuid comes from macos-27.3-26C5035r/profile.toml.
+chip_id = "6050"
+# 5 GiB primary top-down window (0x140000000..0x280000000) + up to 2 GiB adopted below gPhysBase
+# (0xc0000000..0x140000000) via darwinboot-memory-outside = 7 GiB total usable RAM (8 GB DRAM model).
+owned_memory_size = "0x140000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+persistent_data = true
+
+[os_overrides."macos-27.3-26C5035r".payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+target = "macos27"
+build = "26C5035r"
+gpu_addon = true
+data_seed_tool = "scripts/make-macos-data-seed.py"
+skip_setup = true
+data_gib = 85
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+# The owner apfs_boot_util for the read-only root container (launchd mount-phase-1/2), with apfs-boot-shim=1.
+boot_shims = true
+
+[os_overrides."macos-27.3-26C5035r"]
+remove = ["payload.install"]

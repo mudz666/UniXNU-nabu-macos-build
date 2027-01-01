@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Xiaomi Pad 5 (nabu) Phase 1 macOS 27.3 board DTS for UniXNU ADT handoff.
+// devicetree.py requires exactly one contiguous enabled memory@ node matching
+// payload.dram_size; 0xc0000000..0x280000000 exposes 7 GiB of the 8 GB DRAM
+// (strictly above GOP 0x9c000000, ramoops 0xa1800000, and TZ < 0xc0000000).
+/dts-v1/;
+/include/ "sm8150.dtsi"
+
+/ {
+    model = "Xiaomi Pad 5";
+    compatible = "xiaomi,nabu", "qcom,sm8150";
+
+    // Export the radio before launchd evaluates wifid/airportd's device-tree condition.
+    wlan {
+        compatible = "qcom,wcn3990";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
+    memory@c0000000 {
+        device_type = "memory";
+        reg = <0 0xc0000000 0x1 0xc0000000>;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        // Firmware GOP framebuffer: 1600x2560 32bpp, rowBytes 6400.
+        framebuffer@9c000000 {
+            reg = <0 0x9c000000 0 0x1000000>;
+            no-map;
+        };
+
+        // GPU ZAP shader region (a640_zap.b02 signature region).
+        zap@98f15000 {
+            reg = <0 0x98f15000 0 0x2000>;
+            no-map;
+        };
+
+        // MPSS RMTFS shared memory reservation (3 MiB inside 0xc0000000..0x380000000).
+        rmtfs@fe101000 {
+            reg = <0 0xfe101000 0 0x300000>;
+            no-map;
+        };
+    };
+    soc {
+        // Cover GCC (0x00100000), UFS (0x01d84000), apps_smmu (0x15000000), and GIC (0x17a00000).
+        ranges = <0 0 0 0 0 0x20000000>;
+    };
+};
+
+&ufs { status = "okay"; };
+&ufs_smmu { status = "okay"; };
+&gpu { status = "okay"; };
+&gmu { status = "okay"; };
+&gpu_smmu { status = "okay"; };
+&gpucc { status = "okay"; };
+&gcc { status = "okay"; };
