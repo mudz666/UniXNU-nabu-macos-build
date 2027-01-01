@@ -320,28 +320,48 @@ jobs:
           ./unixnu build kernel --os "$UNIXNU_CI_OS"
           df -h "$GITHUB_WORKSPACE"
 
-      - name: Build payload
+      - name: Build payload (with 85 GiB macOS Data seed)
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
-          ./unixnu build payload --os "$UNIXNU_CI_OS"
+          set -euo pipefail
+          WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
+          SEED_OUT="$WORK/runtime/data.dbr"
+          if ! ./unixnu build payload --os "$UNIXNU_CI_OS"; then
+            if [ ! -f "$SEED_OUT" ] && [ -f "out/ipsw/26C5035r/141-22233-021.dmg" ]; then
+              echo "Creating first-install 85 GiB Data seed via sudo..."
+              mkdir -p "$(dirname "$SEED_OUT")"
+              sudo python3 "$WORK/tree/scripts/make-macos-data-seed.py" \
+                out/ipsw/26C5035r/141-22233-021.dmg \
+                "$SEED_OUT" \
+                --gib 85 \
+                --skip-setup
+              sudo chown -R "$(id -u):$(id -g)" "$WORK/runtime"
+              ./unixnu build payload --os "$UNIXNU_CI_OS"
+            else
+              exit 1
+            fi
+          fi
           df -h "$GITHUB_WORKSPACE"
 
-      - name: Stage private deployment bundle
+      - name: Stage deployment bundle
         run: |
+          set -euo pipefail
+          WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
           BUNDLE="$RUNNER_TEMP/nabu-macos27-bundle"
           rm -rf "$BUNDLE"
           mkdir -p "$BUNDLE"
-          find out -maxdepth 4 -ls || true
-          if [ -d out/nabu ]; then
-            cp -a out/nabu "$BUNDLE/out-nabu"
-          fi
-          if [ -f build/nabu-source-storage/root-policies.bin ]; then
+          for sub in payload kernel runtime; do
+            if [ -d "$WORK/$sub" ]; then
+              cp -a "$WORK/$sub" "$BUNDLE/$sub"
+            fi
+          done
+          if [ -f "$WORK/tree/build/nabu-source-storage/root-policies.bin" ]; then
             mkdir -p "$BUNDLE/storage"
-            cp -a build/nabu-source-storage/root-policies.bin "$BUNDLE/storage/"
+            cp -a "$WORK/tree/build/nabu-source-storage/root-policies.bin" "$BUNDLE/storage/"
           fi
-          # Remove huge cached IPSW or intermediate build trees if any got copied
-          find "$BUNDLE" -name "*.ipsw" -delete
+          find "$WORK" -maxdepth 3 -name "*.efi" -exec cp -a {} "$BUNDLE/" \; || true
+          find "$BUNDLE" -maxdepth 3 -ls
           tar -czf "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz" -C "$RUNNER_TEMP" nabu-macos27-bundle
           ls -lh "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
           shasum -a 256 "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
