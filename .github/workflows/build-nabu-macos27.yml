@@ -317,6 +317,30 @@ jobs:
           fi
           xcodebuild -version
 
+      # build-boot-runtime.py builds NativeMetal even with a staged m2v artifact.
+      - name: Prepare NativeMetal runtime dependencies
+        run: |
+          set -euo pipefail
+          brew install glslang shaderc spirv-tools bison ninja
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src,llvm-tools
+          sysroot="$(rustup run 1.98.0 rustc --print sysroot)"
+          host="$(rustup run 1.98.0 rustc -vV | awk '/^host:/ {print $2}')"
+          tools="$(brew --prefix bison)/bin:$(brew --prefix glslang)/bin:$sysroot/lib/rustlib/$host/bin"
+          if [ "$(uname -m)" = arm64 ]; then
+            tools="$tools:$(brew --prefix llvm)/bin"
+          fi
+          export PATH="$tools:$PATH"
+          for tool in ninja glslangValidator glslc spirv-val bison llvm-objcopy; do
+            command -v "$tool" || { echo "::error::Missing $tool"; exit 1; }
+          done
+          glslangValidator --version
+          echo "NATIVE_METAL_TOOLS=$tools" >> "$GITHUB_ENV"
+
       - name: Configure and fetch
         run: |
           ./unixnu defconfig "$DEFCONFIG" -D "$UNIXNU_DEVICE" --os "$UNIXNU_CI_OS"
@@ -332,6 +356,7 @@ jobs:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
           set -euo pipefail
+          export PATH="$NATIVE_METAL_TOOLS:$PATH"
           WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
           SEED_OUT="$WORK/runtime/data.dbr"
           if ! ./unixnu build payload --os "$UNIXNU_CI_OS"; then
