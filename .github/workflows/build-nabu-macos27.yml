@@ -297,6 +297,13 @@ jobs:
               ln -sf mtools "$host_bin/mcopy"
               ln -sf mtools "$host_bin/mdir"
             fi
+            if ! command -v ipsw >/dev/null 2>&1; then
+              curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_universal.tar.gz | tar -xz -C "$host_bin" ipsw
+              chmod +x "$host_bin/ipsw"
+            fi
+            if ! command -v zstd >/dev/null 2>&1; then
+              brew install zstd || true
+            fi
             echo "$host_bin" >> "$GITHUB_PATH"
           else
             brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
