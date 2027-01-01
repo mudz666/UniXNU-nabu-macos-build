@@ -981,7 +981,7 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         if(input_size==sizeof(NativeAdrenoAbiSubmit)) {
             memset(&request,0,sizeof(request));
             memcpy(&request,input,sizeof(NativeAdrenoAbiSubmit));
-            status=submitInner(&request,NativeAdrenoAbiMaxBuffers,false,&reply,clock);
+            status=submitInner(&request,NativeAdrenoAbiMaxBuffers,false,nullptr,0,false,nullptr,0,false,&reply,clock);
         } else {
             memcpy(&request,input,sizeof(NativeAdrenoAbiSubmitScoped));
             status=submitScoped(&request,&reply,clock);
