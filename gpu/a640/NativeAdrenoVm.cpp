@@ -563,7 +563,7 @@ IOReturn NativeAdrenoVm::describeSurfaceKey(uint64_t handle,uint64_t *first_pa,u
     if(record->mapped_spans!=record->spans)return kIOReturnNotReady;
     const size_t total=record->memory->bytes();
     const size_t span_count=record->memory->spanCount();
-    const NativeAdrenoSpan *spans=record->memory->spans();
+    const NativeAdrenoPhysicalSpan *spans=record->memory->spans();
     if(!total || !span_count || !spans)return kIOReturnNotReady;
     auto pageAt=[&](size_t off,uint64_t *out) -> bool {
         for(size_t i=0;i<span_count;++i) {
