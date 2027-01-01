@@ -379,8 +379,10 @@ jobs:
             cp -a "build/adreno-metal-plugin-macos27" "$WORK/tree/build/adreno-metal-plugin-macos27"
             python3 - <<'PY'
           from pathlib import Path
-          p = Path("out/nabu/macos-27.3-26C5035r/nabu_macos_4k/tree/scripts/build-boot-runtime.py")
-          src = p.read_text()
+          targets = [
+              Path("scripts/build-boot-runtime.py"),
+              Path("out/nabu/macos-27.3-26C5035r/nabu_macos_4k/tree/scripts/build-boot-runtime.py"),
+          ]
           needle = "def build_plugin(target, pagesize=None):\n"
           guard = (
               "def build_plugin(target, pagesize=None):\n"
@@ -388,8 +390,20 @@ jobs:
               "    if (prebuilt / 'trust.json').is_file() and (prebuilt / 'NativeAdrenoMetal.bundle').is_dir():\n"
               "        return prebuilt\n"
           )
-          if needle in src and "if (prebuilt / 'trust.json').is_file()" not in src:
+          patched = 0
+          for p in targets:
+              if not p.is_file():
+                  continue
+              src = p.read_text()
+              if "if (prebuilt / 'trust.json').is_file()" in src:
+                  patched += 1
+                  continue
+              if needle not in src:
+                  raise SystemExit(f"Expected {needle!r} in {p}")
               p.write_text(src.replace(needle, guard, 1))
+              patched += 1
+          if patched == 0:
+              raise SystemExit("Did not find scripts/build-boot-runtime.py to patch")
           PY
           fi
           SEED_OUT="$WORK/runtime/data.dbr"
