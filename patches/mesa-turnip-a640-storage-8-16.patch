@@ -1,0 +1,31 @@
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -204,6 +204,9 @@ get_device_extensions(const struct tu_physical_device *device,
+    *ext = (struct vk_device_extension_table) { .table = {
+-      .KHR_8bit_storage = device->info->props.storage_8bit,
+-      .KHR_16bit_storage = device->info->props.storage_16bit,
++      /* nabu A640: metal2vulkan accesses Metal buffers exclusively via
++       * PhysicalStorageBuffer (ldg/stg), which A640 supports natively for 8/16-bit;
++       * keep ir3 SSBO/IBO props.storage_{8,16}bit false while advertising the floor bits. */
++      .KHR_8bit_storage = device->info->props.storage_8bit || device->dev_id.chip_id == 0x06040001,
++      .KHR_16bit_storage = device->info->props.storage_16bit || device->dev_id.chip_id == 0x06040001,
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+@@ -480,5 +483,5 @@ tu_get_physical_device_features(struct tu_physical_device *pdevice,
+    /* Vulkan 1.1 */
+-   features->storageBuffer16BitAccess            = pdevice->info->props.storage_16bit;
++   features->storageBuffer16BitAccess            = pdevice->info->props.storage_16bit || pdevice->dev_id.chip_id == 0x06040001;
+    features->uniformAndStorageBuffer16BitAccess  = false;
+    features->storagePushConstant16               = false;
+    features->storageInputOutput16                = false;
+@@ -499,7 +502,7 @@ tu_get_physical_device_features(struct tu_physical_device *pdevice,
+    /* Vulkan 1.2 */
+    features->samplerMirrorClampToEdge            = true;
+    features->drawIndirectCount                   = true;
+-   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;
++   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit || pdevice->dev_id.chip_id == 0x06040001;
+    features->uniformAndStorageBuffer8BitAccess   = false;
+    features->storagePushConstant8                = false;
+    features->shaderBufferInt64Atomics =

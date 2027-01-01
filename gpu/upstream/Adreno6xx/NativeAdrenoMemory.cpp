@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
+#include "NabuGpuBackingCachePolicy.h"
 #include "NabuGpuCopyPlan.h"
 /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
 extern "C" {volatile uint32_t native_adreno_trace_stage;}
@@ -63,7 +64,9 @@ public:
 enum : size_t {
     BackingCacheEntries=64,
     BackingCacheBytes=64u*1024u*1024u,
-    BackingCacheObjectBytes=16u*1024u*1024u,
+    // A full 1600 x 2560 RGBA16F target needs 31.25 MiB. Keep the total
+    // budget at 64 MiB until macOS memory pressure has been measured.
+    BackingCacheObjectBytes=NabuGpuBackingCacheObjectBytes,
     BackingCacheLowPages=32768
 };
 
@@ -282,8 +285,29 @@ IOReturn evictBacking(CachedBacking &entry,unsigned reason)
 bool takeBacking(size_t bytes,unsigned bits,bool contiguous,bool write_combined,NativeAdrenoBackingStorage &storage)
 {
     NativeAdrenoMemoryBucketStats &bucket=memory_diagnostics.buckets[backingSizeBucket(bytes)];
+    const size_t hit=NabuGpuSelectBackingReuse(
+        backing_cache,BackingCacheEntries,
+        [bytes,bits,contiguous,write_combined](const CachedBacking &entry) {
+            const NativeAdrenoBackingStorage &candidate=entry.storage;
+            return candidate.descriptor && candidate.bytes==bytes &&
+                candidate.output_bits==bits && candidate.contiguous==contiguous &&
+                candidate.write_combined==write_combined && !candidate.quarantined;
+        },
+        [](const CachedBacking &entry) { return entry.sequence; });
+    if(hit<BackingCacheEntries) {
+        CachedBacking &entry=backing_cache[hit];
+        storage=entry.storage;
+        storage.diagnostic_cache_result=NativeAdrenoMemoryCacheResult::Hit;
+        entry={};
+        backing_cache_bytes-=bytes;
+        --backing_cache_count;
+        native_adreno_backing_cache_stats[0]=native_adreno_backing_cache_stats[0]+1;
+        ++bucket.hits;
+        noteBackingCacheSize();
+        return true;
+    }
     bool any=false,sized=false,quarantined_match=false;
-    for(auto &entry:backing_cache) {
+    for(const auto &entry:backing_cache) {
         const NativeAdrenoBackingStorage &candidate=entry.storage;
         if(!candidate.descriptor) {
             continue;
@@ -298,17 +322,7 @@ bool takeBacking(size_t bytes,unsigned bits,bool contiguous,bool write_combined,
         }
         if(candidate.quarantined) {
             quarantined_match=true;
-            continue;
         }
-        storage=candidate;
-        storage.diagnostic_cache_result=NativeAdrenoMemoryCacheResult::Hit;
-        entry={};
-        backing_cache_bytes-=bytes;
-        --backing_cache_count;
-        native_adreno_backing_cache_stats[0]=native_adreno_backing_cache_stats[0]+1;
-        ++bucket.hits;
-        noteBackingCacheSize();
-        return true;
     }
     native_adreno_backing_cache_stats[1]=native_adreno_backing_cache_stats[1]+1;
     ++bucket.misses;
@@ -331,19 +345,19 @@ bool cacheBacking(NativeAdrenoBackingStorage &storage)
         return false;
     }
     while(backing_cache_count==BackingCacheEntries || backing_cache_bytes>BackingCacheBytes-storage.bytes) {
-        CachedBacking *oldest=nullptr;
-        for(auto &entry:backing_cache) {
-            if(entry.storage.descriptor && !entry.storage.quarantined &&
-                (!oldest || entry.sequence<oldest->sequence)) {
-                oldest=&entry;
-            }
-        }
-        if(!oldest) {
+        const size_t victim=NabuGpuSelectBackingEvict(
+            backing_cache,BackingCacheEntries,storage.bytes,
+            [](const CachedBacking &entry) {
+                return entry.storage.descriptor && !entry.storage.quarantined;
+            },
+            [](const CachedBacking &entry) { return entry.storage.bytes; },
+            [](const CachedBacking &entry) { return entry.sequence; });
+        if(victim==BackingCacheEntries) {
             noteBackingReject(BackingRejectNoEvictableEntry);
             return false;
         }
         const unsigned reason=backing_cache_count==BackingCacheEntries?0:1;
-        (void)evictBacking(*oldest,reason);
+        (void)evictBacking(backing_cache[victim],reason);
     }
     for(auto &entry:backing_cache) {
         if(entry.storage.descriptor) {

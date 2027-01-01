@@ -243,6 +243,9 @@ kernel_args = [
   "nabu-usb=1", "nabu-usb-vbus=2",
   "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
   "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1",
+  # The A640 uses a single global retirement timeline. Poll without the
+  # dual-ring IRQ hooks. GOP falls back to CPU copy until a client waits.
+  "fb-gpu=1", "gop-fence-irq=0", "early-retire=0",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
   "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget",
 ]
@@ -262,6 +265,9 @@ tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
 gpu_addon = true
+# Adreno 640 (chip-id 0x06040001) requires the metal2vulkan + Turnip backend;
+# NativeMetal only accepts Adreno 740/750.
+gpu_backend = "m2v"
 data_seed_tool = "scripts/make-macos-data-seed.py"
 skip_setup = true
 data_gib = 85

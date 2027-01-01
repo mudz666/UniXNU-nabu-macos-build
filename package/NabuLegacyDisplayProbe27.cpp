@@ -15,6 +15,7 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
+#include "NabuGopFence.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -38,6 +39,36 @@ extern "C" void nabu_modem_probe(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
 static IOService *gpuHandoffPresenter;
+extern "C" void nabu_gop_close(IOService *, IOService *);
+extern "C" bool nabu_gop_claim(IOService *client) {
+    IOService *presenter = __atomic_load_n(&gpuHandoffPresenter, __ATOMIC_ACQUIRE);
+    return presenter && client && (presenter->isOpen(client) || presenter->open(client));
+}
+extern "C" void nabu_gop_release(IOService *client) {
+    IOService *presenter = __atomic_load_n(&gpuHandoffPresenter, __ATOMIC_ACQUIRE);
+    if (presenter && client) nabu_gop_close(presenter, client);
+}
+// NativeLegacyDisplay enumerates the children of its framebuffer nub. Attach
+// the optional copy service separately, using the nub only as a memory source.
+static void startGpuPresenter(IOService *parent, IOService *nub) {
+    unsigned enabled = 0;
+    PE_parse_boot_argn("fb-gpu", &enabled, sizeof(enabled));
+    if (enabled != 1) return;
+    IOService *presenter = native_gop_presenter_create();
+    bool attached = false;
+    if (presenter && presenter->init()) {
+        native_gop_presenter_set_source(presenter, nub);
+        attached = presenter->attach(parent);
+        if (attached && presenter->start(parent)) {
+            __atomic_store_n(&gpuHandoffPresenter, presenter, __ATOMIC_RELEASE);
+            IOLog("nabu-fb: GOP presenter ready, waiting for client\n");
+            return;
+        }
+    }
+    if (attached) presenter->detach(parent);
+    OSSafeReleaseNULL(presenter);
+    IOLog("nabu-fb: GOP presenter unavailable, retaining CPU copy\n");
+}
 static IOService *activeLegacyDisplay;
 static IOMemoryMap *diagnosticAnchorMapping;
 static IORegistryEntry *unitScaleChosen;
@@ -72,6 +103,7 @@ static bool publishOrMatchWord(IORegistryEntry *entry, const char *key, uint32_t
 extern "C" {
 
 volatile uint32_t native_legacy_gpu_fallbacks, native_legacy_gpu_last_status;
+extern volatile uint64_t native_gop_gpu_offers, native_gop_gpu_completions, native_gop_gpu_failures, native_gop_gpu_abandoned;
 volatile uint32_t native_legacy_stage;
 volatile int native_legacy_meta_status = -1;
 volatile uint32_t native_legacy_init_result, native_legacy_start_result, native_legacy_probe_match;
@@ -371,7 +403,8 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
 
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                              uint32_t width, uint32_t height, uint32_t format) {
-    return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+    IOService *presenter = __atomic_load_n(&gpuHandoffPresenter, __ATOMIC_ACQUIRE);
+    return presenter && native_gop_gpu_offer(presenter, display, memory, stride, width, height, format);
 }
 
 void native_legacy_gpu_fallback_observed(int status) {
@@ -394,6 +427,17 @@ __attribute__((noinline)) void native_legacy_retirement_observed(IOService *disp
     native_legacy_presented_generation = presented;
     native_legacy_retired_frames = frames;
     native_legacy_retirement_calls = native_legacy_retirement_calls + 1;
+    const uint32_t n = native_legacy_retirement_calls;
+    if (n <= 4 || !(n & (n - 1)) || !(n % 600)) {
+        NativeAdrenoSurfaceFenceInfo info;
+        uint32_t submits, fence;
+        nabuGopSnapshot(info, submits, fence);
+        IOLog("nabu-desktop: swaps=%u transfers=%u state=%u ws=%u ws_fence=%u issued=%u retired=%u epoch=%u offers=%llu done=%llu errors=%llu abandoned=%llu fallback=%u\n",
+              n, native_legacy_transfer_calls, info.detail_state, submits, fence,
+              info.global_submitted, info.global_retired, info.recovery_epoch,
+              native_gop_gpu_offers, native_gop_gpu_completions, native_gop_gpu_failures,
+              native_gop_gpu_abandoned, native_legacy_gpu_fallbacks);
+    }
 }
 
 void native_legacy_registration_observed(IOService *display) {
@@ -661,6 +705,7 @@ void native_legacy_display_late_probe(void) {
                     if (started && phase == 4) {
                         activeLegacyDisplay = display;
                         activeGOPNub = nub;
+                        startGpuPresenter(parent, nub);
                         native_legacy_stage = 10;
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);

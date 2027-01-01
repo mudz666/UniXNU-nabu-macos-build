@@ -26,6 +26,19 @@ on:
         description: Build NativeAdrenoMetal.bundle (4K macOS 27) first
         type: boolean
         default: true
+      display_mode:
+        description: Desktop uses GPU composition with CPU scanout. Handoff also offers frames to a privileged GOP client.
+        type: choice
+        options: [desktop, handoff, cpu]
+        default: desktop
+      desktop_diagnostics:
+        description: Enable the existing ramoops console for a diagnostic boot
+        type: boolean
+        default: false
+      compile_only:
+        description: Stop after kernel and plugin checks, without publishing firmware or deployment bundles
+        type: boolean
+        default: true
       adreno_run_id:
         description: Existing run ID to reuse adreno-metal-plugin-macos27 artifact from (skips adreno-metal job)
         required: false
@@ -47,7 +60,7 @@ defaults:
 
 jobs:
   adreno-metal:
-    if: ${{ inputs.build_gpu_addon && inputs.adreno_run_id == '' }}
+    if: ${{ inputs.display_mode != 'cpu' && inputs.build_gpu_addon && inputs.adreno_run_id == '' }}
     name: Build NativeAdrenoMetal (4K macOS 27)
     runs-on: macos-15
     timeout-minutes: 90
@@ -134,15 +147,22 @@ jobs:
           for rel in pins['patches']:
               subprocess.run(['git', '-C', str(work), 'apply', str(root / rel)], check=True)
 
-          nabu_patch = device / 'patches/mesa-turnip-a640-trace-guard.patch'
-          if nabu_patch.is_file():
+          for rel_name, required in (
+              ('patches/mesa-turnip-a640-trace-guard.patch', False),
+              ('patches/mesa-turnip-a640-storage-8-16.patch', True),
+          ):
+              nabu_patch = device / rel_name
+              if not nabu_patch.is_file():
+                  raise SystemExit(f'Missing nabu Mesa patch: {nabu_patch}')
               fwd = subprocess.run(['git', '-C', str(work), 'apply', '--check', str(nabu_patch)], capture_output=True, text=True)
               if fwd.returncode == 0:
                   subprocess.run(['git', '-C', str(work), 'apply', str(nabu_patch)], check=True)
-                  dest_rel = 'patches/mesa/mesa-turnip-a640-trace-guard.patch'
+                  dest_rel = 'patches/mesa/' + nabu_patch.name
                   shutil.copyfile(nabu_patch, root / dest_rel)
                   pins['patches'].append(dest_rel)
                   pins_path.write_text(json.dumps(pins, indent=2) + '\n')
+              elif required:
+                  raise SystemExit(f'Required nabu Mesa patch failed to apply ({nabu_patch.name}): {fwd.stderr}')
           PY
 
       - name: Fetch pinned metal2vulkan source
@@ -167,6 +187,7 @@ jobs:
       - name: Build Turnip, Rust bridge, and 4K-signed NativeAdrenoMetal.bundle
         working-directory: ${{ env.UNIXNU_DIR }}
         run: |
+          python3 "$DEVICE_DIR/tools/nabu_macos_gpu.py" plugin .
           python3 scripts/build-turnip-darwin.py --target macos27
           python3 scripts/build-adreno-metal-bridge.py --target macos27
           python3 scripts/build-adreno-metal-plugin.py \
@@ -184,6 +205,8 @@ jobs:
           mkdir -p "$stage"
           cp -a "$out/NativeAdrenoMetal.bundle" "$stage/"
           cp -a "$out/trust.json" "$stage/"
+          python3 "$DEVICE_DIR/tools/nabu_macos_gpu.py" stamp "$stage" --pagesize "$PAGESIZE"
+          python3 "$DEVICE_DIR/tools/nabu_macos_gpu.py" verify "$stage"
           for extra in \
             adrenoprobed \
             org.blu-sharky.adrenoprobed.plist \
@@ -198,6 +221,7 @@ jobs:
           tar -czf "$RUNNER_TEMP/adreno-metal-plugin-macos27.tar.gz" -C "$RUNNER_TEMP" adreno-metal-plugin-macos27
 
       - name: Upload adreno-metal-plugin-macos27
+        if: ${{ !inputs.compile_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: adreno-metal-plugin-macos27
@@ -207,7 +231,7 @@ jobs:
   kernel-and-payload:
     name: Build Kernel & Payload (nabu_macos_4k_defconfig)
     needs: [adreno-metal]
-    if: ${{ always() && (needs.adreno-metal.result == 'success' || needs.adreno-metal.result == 'skipped') }}
+    if: ${{ !cancelled() && (inputs.compile_only || needs.adreno-metal.result == 'success' || needs.adreno-metal.result == 'skipped') }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     env:
@@ -232,19 +256,21 @@ jobs:
           persist-credentials: false
 
       - name: Download adreno-metal-plugin-macos27 (from this run)
-        if: ${{ inputs.build_gpu_addon && inputs.adreno_run_id == '' }}
+        if: ${{ !inputs.compile_only && inputs.display_mode != 'cpu' && inputs.build_gpu_addon && inputs.adreno_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: adreno-metal-plugin-macos27
           path: ${{ runner.temp }}/gpu-artifact
 
       - name: Download adreno-metal-plugin-macos27 (reused from previous run)
-        if: ${{ inputs.build_gpu_addon && inputs.adreno_run_id != '' }}
+        if: ${{ !inputs.compile_only && inputs.display_mode != 'cpu' && inputs.build_gpu_addon && inputs.adreno_run_id != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.adreno_run_id }}
         run: |
           mkdir -p "$RUNNER_TEMP/gpu-artifact"
-          gh run download "${{ inputs.adreno_run_id }}" -R "${{ github.repository }}" -n adreno-metal-plugin-macos27 -D "$RUNNER_TEMP/gpu-artifact"
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh run download "$RUN_ID" -R "${{ github.repository }}" -n adreno-metal-plugin-macos27 -D "$RUNNER_TEMP/gpu-artifact"
           ls -la "$RUNNER_TEMP/gpu-artifact"
 
       - name: Stage A640 firmware blobs
@@ -263,7 +289,7 @@ jobs:
           shasum -a 256 "$FW_DIR"/*
 
       - name: Stage adreno-metal-plugin-macos27
-        if: ${{ inputs.build_gpu_addon }}
+        if: ${{ !inputs.compile_only && inputs.display_mode != 'cpu' && inputs.build_gpu_addon }}
         run: |
           mkdir -p build
           tar -xzf "$RUNNER_TEMP/gpu-artifact/adreno-metal-plugin-macos27.tar.gz" -C build/
@@ -301,9 +327,6 @@ jobs:
               curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_universal.tar.gz | tar -xz -C "$host_bin" ipsw
               chmod +x "$host_bin/ipsw"
             fi
-            if ! command -v zstd >/dev/null 2>&1; then
-              brew install zstd || true
-            fi
             echo "$host_bin" >> "$GITHUB_PATH"
           else
             brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
@@ -318,33 +341,73 @@ jobs:
           xcodebuild -version
 
       - name: Configure and fetch
+        env:
+          MODE: ${{ inputs.display_mode }}
+          DIAGNOSTICS: ${{ inputs.desktop_diagnostics }}
         run: |
+          set -euo pipefail
+          opts=(--mode "$MODE")
+          if [[ "$DIAGNOSTICS" == true ]]; then opts+=(--diagnostics); fi
+          python3 device/tools/nabu_macos_gpu.py configure device/board.toml "${opts[@]}"
+          if [[ "$MODE" != cpu && "${{ inputs.build_gpu_addon && !inputs.compile_only }}" == true ]]; then
+            python3 device/tools/nabu_macos_gpu.py verify build/adreno-metal-plugin-macos27
+          fi
           ./unixnu defconfig "$DEFCONFIG" -D "$UNIXNU_DEVICE" --os "$UNIXNU_CI_OS"
           ./unixnu fetch --os "$UNIXNU_CI_OS"
 
       - name: Build kernel
         run: |
+          WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
+          python3 device/tools/nabu_macos_gpu.py kernel "$WORK/tree"
           ./unixnu build kernel --os "$UNIXNU_CI_OS"
+          cmp device/gpu/upstream/Adreno6xx/NativeAdrenoABI.h "$WORK/tree/drivers/Adreno740/NativeAdrenoABI.h"
           df -h "$GITHUB_WORKSPACE"
 
       - name: Build payload (with 85 GiB macOS Data seed)
+        if: ${{ !inputs.compile_only }}
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_GPU_BACKEND: m2v
         run: |
           set -euo pipefail
           WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
+          # Reuse the prebuilt 4K-signed m2v plugin staged from the adreno-metal job when present,
+          # so build-boot-runtime.py packages AdrenoMetal + Turnip (A640) without rebuilding Mesa/Rust.
+          if [ -f "build/adreno-metal-plugin-macos27/trust.json" ] && [ -d "build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle" ]; then
+            mkdir -p "$WORK/tree/build"
+            rm -rf "$WORK/tree/build/adreno-metal-plugin-macos27"
+            cp -a "build/adreno-metal-plugin-macos27" "$WORK/tree/build/adreno-metal-plugin-macos27"
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("out/nabu/macos-27.3-26C5035r/nabu_macos_4k/tree/scripts/build-boot-runtime.py")
+          src = p.read_text()
+          needle = "def build_plugin(target, pagesize=None):\n"
+          guard = (
+              "def build_plugin(target, pagesize=None):\n"
+              "    prebuilt = ROOT / 'build' / {'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}.get(target, 'adreno-metal-plugin')\n"
+              "    if (prebuilt / 'trust.json').is_file() and (prebuilt / 'NativeAdrenoMetal.bundle').is_dir():\n"
+              "        return prebuilt\n"
+          )
+          if needle in src and "if (prebuilt / 'trust.json').is_file()" not in src:
+              p.write_text(src.replace(needle, guard, 1))
+          PY
+          fi
           SEED_OUT="$WORK/runtime/data.dbr"
-          if ! ./unixnu build payload --os "$UNIXNU_CI_OS"; then
+          if ! ./unixnu build payload --os "$UNIXNU_CI_OS" --gpu-backend m2v 2>&1 | tee "$RUNNER_TEMP/nabu-payload.log"; then
+            grep -q 'No Data seed' "$RUNNER_TEMP/nabu-payload.log" || exit 1
             if [ ! -f "$SEED_OUT" ] && [ -f "out/ipsw/26C5035r/141-22233-021.dmg" ]; then
               echo "Creating first-install 85 GiB Data seed via sudo..."
               mkdir -p "$(dirname "$SEED_OUT")"
+              uuid="$(sed -n 's/^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="\([^"]*\)"$/\1/p' "$WORK/.config")"
+              test -n "$uuid"
               sudo python3 "$WORK/tree/scripts/make-macos-data-seed.py" \
                 out/ipsw/26C5035r/141-22233-021.dmg \
                 "$SEED_OUT" \
                 --gib 85 \
+                --volume-uuid "$uuid" \
                 --skip-setup
               sudo chown -R "$(id -u):$(id -g)" "$WORK/runtime"
-              ./unixnu build payload --os "$UNIXNU_CI_OS"
+              ./unixnu build payload --os "$UNIXNU_CI_OS" --gpu-backend m2v
             else
               exit 1
             fi
@@ -352,6 +415,7 @@ jobs:
           df -h "$GITHUB_WORKSPACE"
 
       - name: Stage deployment bundle
+        if: ${{ !inputs.compile_only }}
         run: |
           set -euo pipefail
           WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
@@ -374,6 +438,7 @@ jobs:
           shasum -a 256 "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
 
       - name: Upload private build bundle
+        if: ${{ !inputs.compile_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: nabu-macos27-bundle
@@ -381,7 +446,7 @@ jobs:
           retention-days: 7
 
       - name: Upload logs on failure
-        if: failure()
+        if: ${{ failure() && !inputs.compile_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: nabu-macos27-failure-logs

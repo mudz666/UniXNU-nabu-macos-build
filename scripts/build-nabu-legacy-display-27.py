@@ -186,6 +186,27 @@ def make_late_object(command, cwd, source_name, obj_path, late_path, objcopy):
     return late_path
 
 
+def presenter_source(source):
+    # The regular GOP client abandons a pending swap on detach. The A640
+    # connection must do the same before releasing exclusive presenter ownership.
+    anchor = '    void abandonSwap();'
+    require(source.count(anchor) == 1, 'Unexpected NativeGOPPresenter close ABI')
+    return source.replace(anchor, anchor + '''
+public:
+    void closeHandoff(IOService *client) {
+        if (isOpen(client)) {
+            abandonSwap();
+            close(client);
+        }
+    }
+private:''') + '''
+extern "C" void nabu_gop_close(IOService *service, IOService *client) {
+    if (NativeGOPPresenter *p=OSDynamicCast(NativeGOPPresenter,service))
+        p->closeHandoff(client);
+}
+'''
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, default=Path.cwd())
@@ -378,9 +399,14 @@ public:
                             r['directory'], 'NativeLegacyDisplay.cpp', obj, OUT / 'NativeLegacyDisplay.late.o', objcopy)
 
     # 2. NativeGOPPresenter + NativeKeyStoreEvents
-    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
     gop_dir = ROOT / 'build/native-gop-presenter'
-    gop_late = make_late_object(json.loads((gop_dir / 'compile-command.json').read_text()),
+    gop_dir.mkdir(parents=True, exist_ok=True)
+    gop_src = ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp'
+    staged = gop_dir / gop_src.name
+    staged.write_text(presenter_source(gop_src.read_text(encoding='utf-8')), encoding='utf-8')
+    gop_cmd = compile_cpp(staged, gop_dir / 'NativeGOPPresenter.o', ('-I', str(gop_src.parent)))
+    (gop_dir / 'compile-command.json').write_text(json.dumps(gop_cmd, indent=2))
+    gop_late = make_late_object(gop_cmd,
                                 r['directory'], 'NativeGOPPresenter.cpp',
                                 gop_dir / 'NativeGOPPresenter.o', gop_dir / 'NativeGOPPresenter.late.o', objcopy)
 
@@ -464,17 +490,7 @@ extern "C" bool native_adreno_both_rings_fences(uint32_t *r0_sub, uint32_t *r0_h
     return false;
 }
 extern "C" void native_adreno_disarm_display_watch(void) {}
-extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
-    if (submitted) *submitted = 0;
-    if (retired) *retired = 0;
-    return false;
-}
-extern "C" bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) {
-    if (a) *a = 0;
-    if (b) *b = 0;
-    if (c) *c = 0;
-    return false;
-}
+// The single-ring fence implementation lives in NabuLegacyDisplayProbe27.cpp.
 extern "C" void native_adreno_register_display_wake(void (*)(void *), void *) {}
 extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2], uint32_t *recovery_epoch) {
     if (ring_done) { ring_done[0] = 0; ring_done[1] = 0; }
@@ -482,7 +498,7 @@ extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2], uint32_t
     return false;
 }
 extern "C" void native_adreno_scanout_released(void) {}
-extern "C" bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) {return false;}
+// No lock-free per-surface tracking on A640.
 extern "C" bool native_dpu_query_ubwc_surface(uint64_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {return false;}
 extern "C" bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {return false;}
 extern "C" void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
@@ -649,12 +665,12 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
     sources = [
         ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
         ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
-        ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp',
+        gop_src, staged,
         ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
         ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
         ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
         ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
-        probe_src, cpufreq_src, ks_probe_src, DEVICE / 'package/AksDiagExport.h',
+        probe_src, DEVICE / 'package/NabuGopFence.h', cpufreq_src, ks_probe_src, DEVICE / 'package/AksDiagExport.h',
         aes_probe_src, touch_src,
         ABI_PATH, AES_ABI_PATH, HID_ABI_PATH,
     ]

@@ -35,14 +35,26 @@ extern "C" volatile uint32_t native_adreno_pool_mib;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" IOReturn native_gop_handoff_call(uint32_t,task_t,const void *,size_t,void *,size_t);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
-static IOReturn nabuMacosDisplayCall(uint32_t op,task_t task,const void *,const void *in,
+extern "C" bool nabu_gop_claim(IOService *);
+extern "C" void nabu_gop_release(IOService *);
+static IOService *handoffClient(const void *connection)
+{
+    return static_cast<IOService *>(const_cast<void *>(connection));
+}
+static IOReturn nabuMacosDisplayCall(uint32_t op,task_t task,const void *connection,const void *in,
     size_t inSize,void *out,size_t outSize)
 {
+    if(!nabu_gop_claim(handoffClient(connection)))return kIOReturnNotReady;
     return native_gop_handoff_call(op,task,in,inSize,out,outSize);
 }
-static IOMemoryDescriptor *nabuMacosDisplayMemory(task_t,const void *)
+static IOMemoryDescriptor *nabuMacosDisplayMemory(task_t,const void *connection)
 {
+    if(!nabu_gop_claim(handoffClient(connection)))return nullptr;
     return native_gop_handoff_memory();
+}
+static void nabuMacosDisplayClose(const void *connection)
+{
+    nabu_gop_release(handoffClient(connection));
 }
 #else
 extern "C" IOReturn nabu_gpu_scanout_display_call(uint32_t,task_t,const void *,const void *,size_t,void *,size_t);
@@ -1146,7 +1158,7 @@ IOReturn A640State::startCp()
     }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     const NativeAdrenoIntegration callbacks={nabuMacosDisplayCall,nabuMacosDisplayMemory,
-        nullptr,nullptr};
+        nullptr,nabuMacosDisplayClose};
 #else
     const NativeAdrenoIntegration callbacks={nabu_gpu_scanout_display_call,nabu_gpu_scanout_display_memory,
         nullptr,nabu_gpu_scanout_display_close};

@@ -286,6 +286,9 @@ uint32_t boProfileDumpBusy=0;
 /* Bounded ramoops/serial telemetry counters for ABI v2 bring-up. */
 uint32_t gLogOpens=0,gLogRefusals=0,gLogMarks=0,gLogStreams=0;
 uint32_t gLogQueries=0,gLogDevInfos=0,gLogTimestamps=0,gLogSubmits=0,gLogImports=0,gLogErrors=0;
+#if XNU_TARGET_OS_OSX
+uint32_t windowSubmits=0,windowFence=0;
+#endif
 
 /* Debounced 0x7fff / 0x7ffe streamed text buffer for IOLog visibility (256 B so full refusal/contract lines never truncate). */
 IOLock *gStreamLock=nullptr;
@@ -1036,6 +1039,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     IOReturn status;
     uint64_t timeoutNs=0;
     bool sleepingWait=false;
+    bool sampleWindow=false;
     NativeAdrenoAbiWaitFence legacyPoll{};
     const void *waitInput=input;
     if(method==NativeAdrenoMethodWaitFence && input && input_size==sizeof(legacyPoll)) {
@@ -1113,6 +1117,14 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             thread_call_enter(g.completionCall);
         } else if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
             method==NativeAdrenoMethodSubmitManifestFlex) {
+#if XNU_TARGET_OS_OSX
+            if(!status && !connection->kernel_ && !strncmp(connection->name_,kRenderServer,sizeof connection->name_) &&
+               output && output_size==sizeof(NativeAdrenoAbiSubmitReply)) {
+                windowFence=uint32_t(static_cast<const NativeAdrenoAbiSubmitReply *>(output)->fence);
+                const uint32_t n=++windowSubmits;
+                sampleWindow=n<=4 || !(n&(n-1));
+            }
+#endif
             publishSharedStatus();
         }
         if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
@@ -1163,7 +1175,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         method==NativeAdrenoMethodSubmitManifestFlex) {
         const bool logOk=__atomic_fetch_add(&gLogSubmits,1,__ATOMIC_RELAXED)<12;
         const bool logErr=status && __atomic_fetch_add(&gLogErrors,1,__ATOMIC_RELAXED)<8;
-        if(logOk || logErr) {
+        if(logOk || logErr || sampleWindow) {
             const uint64_t fence=(!status && output && output_size==sizeof(NativeAdrenoAbiSubmitReply))?
                 static_cast<const NativeAdrenoAbiSubmitReply *>(output)->fence:0;
             IOLog("NativeAdrenoMetal: submit process=%s m=%u status=%08x in=%zu fence=%llu\n",
@@ -1435,6 +1447,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
 {
     if(handler)*handler=nullptr;
     if(!handler || !g.published)return kIOReturnNotReady;
+#if XNU_TARGET_OS_OSX
+    // Match the GOP client's privilege check before exposing writable scanout.
+    if(type==NativeAdrenoHandoffOpenType &&
+       IOUserClient::clientHasPrivilege(securityID,kIOClientPrivilegeAdministrator)!=kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
+#endif
     /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so
      * that a sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. */
     if((type>>16)==NativeAdrenoPluginOpenType && (type&0xffff)) {
@@ -1773,7 +1791,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     }
     native_adreno_profile_set_continuous_clock(profileContinuousMicroseconds);
     nabu_gpu_problem_log_initialize();
-    g.service=service;g.published=true;
+    g.service=service;
+    __atomic_store_n(&g.published,true,__ATOMIC_RELEASE);
     service->setName("NativeAdrenoGpu");
     service->registerService();
 
@@ -2014,6 +2033,25 @@ extern "C" void native_adreno_gpu_interrupt(bool failed)
     }
     thread_call_enter(g.completionCall);
 }
+#if XNU_TARGET_OS_OSX
+// The display workloop must never block behind a submit or recurse into
+// scheduler callbacks. A missing producer is distinct from a busy/faulted one.
+extern "C" unsigned nabu_a640_display_snapshot(uint32_t *issued,uint32_t *retired,
+    uint32_t *epoch,uint32_t *wsCount,uint32_t *wsFence)
+{
+    *issued=*retired=*epoch=0;
+    *wsCount=*wsFence=0;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE))return 0;
+    if(!IOLockTryLock(g.lock))return 1;
+    *wsCount=windowSubmits;
+    *wsFence=windowFence;
+    const bool ok=!g.failed && g.submit->softwareFenceStatus(issued,retired,nullptr);
+    *epoch=g.submit->recoveryEpoch();
+    IOLockUnlock(g.lock);
+    return ok?2u:3u;
+}
+#endif
+
 extern "C" int native_adreno_progress(uint32_t *submitted,uint32_t *completed)
 {
     if(!g.published || !g.lock || !submitted || !completed) {
