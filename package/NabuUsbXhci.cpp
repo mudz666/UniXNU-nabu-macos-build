@@ -1243,7 +1243,22 @@ void worker(void *, wait_result_t) {
 
 }  // namespace
 
+extern "C" void nabu_usb_cdc_log_start(void);
+
 extern "C" void nabu_usb_probe(void) {
+    // Never start the xHCI worker or drive VBUS in diagnostic device mode.
+    unsigned capture = 0;
+    if (PE_parse_boot_argn("nabu-usb-cdc-log", &capture, sizeof capture) && capture == 1) {
+        unsigned host = 0, vbus = 0;
+        PE_parse_boot_argn("nabu-usb", &host, sizeof host);
+        PE_parse_boot_argn("nabu-usb-vbus", &vbus, sizeof vbus);
+        if (host || vbus) {
+            IOLog("NabuUsb: conflicting USB roles, refusing controller access\n");
+            return;
+        }
+        nabu_usb_cdc_log_start();
+        return;
+    }
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("nabu-usb", &enabled, sizeof enabled) || enabled != 1u) return;
     thread_t thread = nullptr;

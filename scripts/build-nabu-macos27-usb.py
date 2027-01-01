@@ -372,7 +372,16 @@ def main():
     late = defer_mod_init(cmd, cpp_rec['directory'], 'NabuUsbXhci.cpp', obj, out / 'NabuUsbXhci.late.o', objcopy)
     target.check_object(late.read_bytes(), 'NabuUsbXhci.late.o')
 
-    objects = [late, *stub_objs]
+    # The console producer is in XNU. This object owns the shared RAM ring
+    # and drains it only when the diagnostic device role is requested.
+    cdc = device / 'usb/NabuUsbCaptureCdc.cpp'
+    cdc_obj = out / 'NabuUsbCaptureCdc.o'
+    cdc_cmd = build.compile_command(cpp_rec, cdc, cdc_obj, includes,
+                                    [*flags, '-DNABU_LOG_IMPLEMENTATION=1',
+                                     '-DNABU_MACOS_CDC=1'])
+    subprocess.run(cdc_cmd, cwd=cpp_rec['directory'], check=True)
+    target.check_object(cdc_obj.read_bytes(), cdc.name)
+    objects = [late, cdc_obj, *stub_objs]
     archive = out / 'libNabuUsb.a'
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *(str(o) for o in objects)], check=True)

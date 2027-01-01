@@ -30,8 +30,8 @@
 //   nabu-usb-cdc-log-smmu=1   allow SMMU planning and DMA enablement
 //   nabu-usb-cdc-log-rounds=N pump rounds (default 20000, clamped to 60000)
 //
-// Build gate: compiled and linked only when NABU_CAPTURE_LOG=1; the call site
-// is injected by nabu_capture_source.py after bsd_autoconf().
+// iPadOS uses NABU_CAPTURE_LOG and the bsd_autoconf hook. macOS links
+// this into libNabuUsb and selects one role in nabu_usb_probe().
 
 #include "NabuUsbCaptureRegs.h"
 #include "NabuUsbSmmu.h"
@@ -1141,13 +1141,20 @@ usb_run(void)
 
 	int init = 0;
 	int allow_smmu = 0;
-	unsigned rounds = 20000;
+	#ifdef NABU_MACOS_CDC
+	constexpr unsigned max_rounds = 900000; // about 30 min at 2 ms per round
+	constexpr unsigned default_rounds = max_rounds;
+#else
+	constexpr unsigned max_rounds = 60000;
+	constexpr unsigned default_rounds = 20000;
+#endif
+	unsigned rounds = default_rounds;
 	(void)PE_parse_boot_argn("nabu-usb-cdc-log-init", &init, sizeof(init));
 	(void)PE_parse_boot_argn("nabu-usb-cdc-log-smmu", &allow_smmu,
 	    sizeof(allow_smmu));
 	if (!PE_parse_boot_argn("nabu-usb-cdc-log-rounds", &rounds,
-	    sizeof(rounds)) || rounds > 60000u) {
-		rounds = 20000u;
+	    sizeof(rounds)) || rounds > max_rounds) {
+		rounds = default_rounds;
 	}
 
 	if (!gcc_gate_readonly()) {

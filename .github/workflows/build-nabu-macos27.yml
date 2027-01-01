@@ -423,20 +423,49 @@ jobs:
           ls -lh "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
           shasum -a 256 "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
 
-      - name: Upload private build bundle
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: nabu-macos27-bundle
-          path: ${{ runner.temp }}/nabu-macos27-bundle.tar.gz
-          retention-days: 7
+      - name: Check CDC link and encrypt the device bundle
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          data = Path("out/nabu/macos-27.3-26C5035r/nabu_macos_4k/kernel/kernel.macho").read_bytes()
+          for token in (b"NABU USB CDCLOG", b"nabu-usb-cdc-log", b"conflicting USB roles"):
+              if token not in data:
+                  raise SystemExit("USB console missing from kernel")
+          PY
+          cat > "$RUNNER_TEMP/recipient.pem" <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIDtjCCAh6gAwIBAgIISrsH72WvMygwDQYJKoZIhvcNAQELBQAwGzEZMBcGA1UE
+          AxMQTmFidSBDSSBhcnRpZmFjdDAeFw0yNzAxMDExMjM1NTFaFw0yODAxMDExMjQw
+          NTFaMBsxGTAXBgNVBAMTEE5hYnUgQ0kgYXJ0aWZhY3QwggGiMA0GCSqGSIb3DQEB
+          AQUAA4IBjwAwggGKAoIBgQD5lts2NGTC5MYTyK6TA36umKXCnADNBmQTStR3qb7d
+          Birt0q4B01qqKaRD0lksLqJygPM+odBK8DwnxZmdjrT78s6lxTH3CXSrx6YEI1uE
+          e8BRl3JwHjnNNXNSnnSWxjxtiru+esPqG0J2QWpfoFcyA8yz1w8PXMTT5y2Nk6jL
+          vgnQOnUbgT+ahLuK1dkayT40snQ9E3YR9dJ6gUyOzgXmzN2zes8sTMvvKxNv3t1+
+          1m2r5BJ40qbLCeW67Zr9Ikxo6yohs5XBduOUnVWbf4F+enkxg83vFT+Bv1jjsPVz
+          9bR/GoQPhz2tswitQUnkZ8e560RSl/jB3TE7OaMMV2sAzGmuvoi+mDm6PDNj0zkH
+          AJuLH1iIqBIO/BF2P8RGysnFR1Xbjn4GtPnTwOAabaDQCiaR90nYrRU3NYvhv7Nd
+          1MJ+AKFX2xqRS9k69gUUL/vzUp8Kxo1skOFeNeCNSBiyWoJvPjEzEpev8tPVNVzX
+          YKMRoGH1znDRUIRXABDjZ6kCAwEAATANBgkqhkiG9w0BAQsFAAOCAYEAEM61VWY8
+          qz1HQ7zWpoQSyceW4j5QA3BqA1R/y1ppwn7J126mu0Y9JUa+w+MovvJM0MwBndzK
+          nol9il2U8zPrIBhSYRGDA2t7tXRg2eUxce7F18fXYKykDTk485J3TSJQU4qzxvKu
+          glBU+gnakMRUhYZBM4Ajb0z9h1muIcrXYOs0CHbN5+IpV//ep68E4/JySWorxsu5
+          rZAYJZqMSS/dM4FGG2c3St10tIfIf9Kmmwcf45do0ziITsuyXLpJBRIg1TjQCumd
+          u2LltmRaHajATCnmsO6uCM9NPTq+qfimZ9MKJh+U3KYhl410eoa709tJNAhTHvwK
+          bPZnZ70MleysD9XURdreshb5XYWrvXLQRFb6EIVbEmA7uFGRLMIGqbSKMLzGmU/l
+          9jQx4r6+4MBHpdqjmCZhzyXiXis4RxqXCxNXqwmPWloiWK6ElT1Z3VBaXhK/Xuo7
+          dsTFvCuBtjkLKWl2SfKoV4rU0u3gZ2zyKJaqV6Wi0hqTKsIQutsTtZeB
+          -----END CERTIFICATE-----
+          PEM
+          "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-cbc -outform DER \
+            -in "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz" \
+            -out "$RUNNER_TEMP/nabu-usb.cms" "$RUNNER_TEMP/recipient.pem"
+          shasum -a 256 "$RUNNER_TEMP/nabu-usb.cms"
 
-      - name: Upload logs on failure
-        if: failure()
+      - name: Upload encrypted USB build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: nabu-macos27-failure-logs
-          path: |
-            out/**/logs/*.log
-            build/**/*.log
-          if-no-files-found: ignore
+          name: nabu-usb-encrypted
+          path: ${{ runner.temp }}/nabu-usb.cms
+          if-no-files-found: error
           retention-days: 7
