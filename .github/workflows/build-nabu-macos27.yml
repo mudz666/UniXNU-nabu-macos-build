@@ -349,6 +349,38 @@ jobs:
           ./unixnu defconfig "$DEFCONFIG" -D "$UNIXNU_DEVICE" --os "$UNIXNU_CI_OS"
           ./unixnu fetch --os "$UNIXNU_CI_OS"
 
+      - name: Check Apple Clang driver warning support
+        run: |
+          set -euo pipefail
+          probe=(xcrun clang++ -x c++ -fsyntax-only -Werror -Wunknown-warning-option)
+          "${probe[@]}" /dev/null
+          if "${probe[@]}" -Wno-unnecessary-virtual-specifier /dev/null; then
+            exit 0
+          fi
+          # Xcode 26.3 rejects this newer warning group. Keep -Werror intact.
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          flag = "-Wno-unnecessary-virtual-specifier"
+          for root in (Path("scripts"), Path(os.environ["UNIXNU_DEVICE"]) / "scripts"):
+              for path in sorted(root.glob("*")):
+                  if path.suffix not in {".py", ".sh"} or not path.is_file():
+                      continue
+                  src = path.read_text(encoding="utf-8")
+                  if flag not in src:
+                      continue
+                  # Python argument lists (including the last item) and XNU flag strings.
+                  updated = src.replace(f"'{flag}',", "").replace(f", '{flag}']", "]")
+                  updated = updated.replace(f" {flag} ", " ")
+                  if flag in updated:
+                      raise SystemExit(f"Review warning flag syntax in {path}")
+                  if path.suffix == ".py":
+                      compile(updated, str(path), "exec")
+                  path.write_text(updated, encoding="utf-8", newline="\n")
+                  print(f"Removed unsupported {flag} from {path}")
+          PY
+
       - name: Build kernel
         run: |
           set -euo pipefail
