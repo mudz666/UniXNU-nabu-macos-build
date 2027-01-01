@@ -26,9 +26,14 @@ on:
         description: Build NativeAdrenoMetal.bundle (4K macOS 27) first
         type: boolean
         default: true
+      adreno_run_id:
+        description: Existing run ID to reuse adreno-metal-plugin-macos27 artifact from (skips adreno-metal job)
+        required: false
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
@@ -42,7 +47,7 @@ defaults:
 
 jobs:
   adreno-metal:
-    if: ${{ inputs.build_gpu_addon }}
+    if: ${{ inputs.build_gpu_addon && inputs.adreno_run_id == '' }}
     name: Build NativeAdrenoMetal (4K macOS 27)
     runs-on: macos-15
     timeout-minutes: 90
@@ -226,12 +231,36 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Download adreno-metal-plugin-macos27
-        if: ${{ inputs.build_gpu_addon }}
+      - name: Download adreno-metal-plugin-macos27 (from this run)
+        if: ${{ inputs.build_gpu_addon && inputs.adreno_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: adreno-metal-plugin-macos27
           path: ${{ runner.temp }}/gpu-artifact
+
+      - name: Download adreno-metal-plugin-macos27 (reused from previous run)
+        if: ${{ inputs.build_gpu_addon && inputs.adreno_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gpu-artifact"
+          gh run download "${{ inputs.adreno_run_id }}" -R "${{ github.repository }}" -n adreno-metal-plugin-macos27 -D "$RUNNER_TEMP/gpu-artifact"
+          ls -la "$RUNNER_TEMP/gpu-artifact"
+
+      - name: Stage A640 firmware blobs
+        env:
+          NABU_A640_ZAP_TAR_B64: ${{ secrets.NABU_A640_ZAP_TAR_B64 }}
+        run: |
+          set -euo pipefail
+          FW_DIR="$UNIXNU_DEVICE/.cache/firmware"
+          mkdir -p "$FW_DIR"
+          for f in a640_gmu.bin a630_sqe.fw; do
+            curl -fsSL -o "$FW_DIR/$f" "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/$f" || \
+            curl -fsSL -o "$FW_DIR/$f" "https://raw.githubusercontent.com/wkennington/linux-firmware/master/qcom/$f"
+          done
+          printf '%s' "$NABU_A640_ZAP_TAR_B64" | base64 -d | tar -xz -C "$FW_DIR"
+          ls -la "$FW_DIR"
+          shasum -a 256 "$FW_DIR"/*
 
       - name: Stage adreno-metal-plugin-macos27
         if: ${{ inputs.build_gpu_addon }}
