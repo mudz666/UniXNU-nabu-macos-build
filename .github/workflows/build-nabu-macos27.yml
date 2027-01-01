@@ -7,6 +7,8 @@ on:
         description: macOS 26 runner label (use macos-26-intel if macos-26 queue is busy)
         type: choice
         options:
+          - macos-latest
+          - macos-15
           - macos-26
           - macos-26-intel
         default: macos-26
@@ -319,6 +321,7 @@ jobs:
 
       # build-boot-runtime.py builds NativeMetal even with a staged m2v artifact.
       - name: Prepare NativeMetal runtime dependencies
+        if: ${{ inputs.adreno_run_id == '' }}
         run: |
           set -euo pipefail
           brew install glslang shaderc spirv-tools bison ninja
@@ -373,21 +376,37 @@ jobs:
       - name: Build payload (with 85 GiB macOS Data seed)
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_GPU_BACKEND: m2v
         run: |
           set -euo pipefail
-          export PATH="$NATIVE_METAL_TOOLS:$PATH"
+          if [ -n "${NATIVE_METAL_TOOLS:-}" ]; then
+            export PATH="$NATIVE_METAL_TOOLS:$PATH"
+          fi
           WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
-          export NATIVE_METAL_DIR="$GITHUB_WORKSPACE/drivers/NativeMetal"
           abi="$WORK/tree/drivers/Adreno740"
           cmp "$UNIXNU_DEVICE/gpu/upstream/Adreno6xx/NativeAdrenoABI.h" "$abi/NativeAdrenoABI.h"
-          for file in "$abi/NativeAdrenoABI.h" "$WORK/tree/drivers/GopFramebuffer/NativeGOPWire.h" \
-                      "$NATIVE_METAL_DIR/cpp/pm4-a740/src/emitter.cpp" \
-                      "$NATIVE_METAL_DIR/cpp/air-to-nir/src/air_to_nir.cpp"; do
-            test -f "$file" || { echo "::error::Missing runtime input $file"; exit 1; }
-          done
+          if [ -f "build/adreno-metal-plugin-macos27/trust.json" ] && [ -d "build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle" ]; then
+            mkdir -p "$WORK/tree/build"
+            rm -rf "$WORK/tree/build/adreno-metal-plugin-macos27"
+            cp -a "build/adreno-metal-plugin-macos27" "$WORK/tree/build/adreno-metal-plugin-macos27"
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("out/nabu/macos-27.3-26C5035r/nabu_macos_4k/tree/scripts/build-boot-runtime.py")
+          src = p.read_text()
+          needle = "def build_plugin(target, pagesize=None):\n"
+          guard = (
+              "def build_plugin(target, pagesize=None):\n"
+              "    prebuilt = ROOT / 'build' / {'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}.get(target, 'adreno-metal-plugin')\n"
+              "    if (prebuilt / 'trust.json').is_file() and (prebuilt / 'NativeAdrenoMetal.bundle').is_dir():\n"
+              "        return prebuilt\n"
+          )
+          if needle in src and "if (prebuilt / 'trust.json').is_file()" not in src:
+              p.write_text(src.replace(needle, guard, 1))
+          PY
+          fi
           SEED_OUT="$WORK/runtime/data.dbr"
           # Let UniXNU extract and decrypt the OS component before seed creation.
-          if ! ./unixnu build payload --os "$UNIXNU_CI_OS" 2>&1 | tee "$RUNNER_TEMP/nabu-payload.log"; then
+          if ! ./unixnu build payload --os "$UNIXNU_CI_OS" --gpu-backend m2v 2>&1 | tee "$RUNNER_TEMP/nabu-payload.log"; then
             grep -q 'No Data seed' "$RUNNER_TEMP/nabu-payload.log" || exit 1
             test ! -e "$SEED_OUT"
             uuid="$(sed -n 's/^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="\([^"]*\)"$/\1/p' "$WORK/.config")"
@@ -395,9 +414,10 @@ jobs:
             mkdir -p "$(dirname "$SEED_OUT")"
             sudo python3 "$WORK/tree/scripts/make-macos-data-seed.py" \
               out/ipsw/26C5035r/141-22233-021.dmg \
-              "$SEED_OUT" --gib 85 --volume-uuid "$uuid" --skip-setup
+              "$SEED_OUT" --gib 85 --volume-uuid "$uuid" --skip-setup \
+              --user nabu:password --real-name Nabu --auto-login
             sudo chown "$(id -u):$(id -g)" "$SEED_OUT"
-            ./unixnu build payload --os "$UNIXNU_CI_OS"
+            ./unixnu build payload --os "$UNIXNU_CI_OS" --gpu-backend m2v
           fi
           df -h "$GITHUB_WORKSPACE"
 
