@@ -258,7 +258,7 @@ jobs:
             curl -fsSL -o "$FW_DIR/$f" "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/$f" || \
             curl -fsSL -o "$FW_DIR/$f" "https://raw.githubusercontent.com/wkennington/linux-firmware/master/qcom/$f"
           done
-          printf '%s' "$NABU_A640_ZAP_TAR_B64" | base64 -d | tar -xz -C "$FW_DIR"
+          python3 -c 'import base64, os, sys; sys.stdout.buffer.write(base64.b64decode(os.environ["NABU_A640_ZAP_TAR_B64"]))' | tar -xz -C "$FW_DIR"
           ls -la "$FW_DIR"
           shasum -a 256 "$FW_DIR"/*
 
