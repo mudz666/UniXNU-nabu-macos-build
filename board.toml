@@ -262,6 +262,9 @@ tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
 gpu_addon = true
+# Adreno 640 (chip-id 0x06040001) requires the metal2vulkan + Turnip backend;
+# NativeMetal only accepts Adreno 740/750.
+gpu_backend = "m2v"
 data_seed_tool = "scripts/make-macos-data-seed.py"
 skip_setup = true
 data_gib = 85

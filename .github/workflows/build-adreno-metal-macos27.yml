@@ -252,24 +252,31 @@ jobs:
               print(f'Applying {rel}', flush=True)
               subprocess.run(['git', '-C', str(work), 'apply', str(patch)], check=True)
 
-          # Apply nabu A640 trace guard and register it so mesa_patch_identity.py accepts it.
-          nabu_patch = device / 'patches/mesa-turnip-a640-trace-guard.patch'
-          if not nabu_patch.is_file():
-              raise SystemExit(f'Missing nabu Mesa patch: {nabu_patch}')
-          fwd = subprocess.run(['git', '-C', str(work), 'apply', '--check', str(nabu_patch)], capture_output=True, text=True)
-          if fwd.returncode == 0:
-              subprocess.run(['git', '-C', str(work), 'apply', str(nabu_patch)], check=True)
-              dest_rel = 'patches/mesa/mesa-turnip-a640-trace-guard.patch'
-              shutil.copyfile(nabu_patch, root / dest_rel)
-              pins['patches'].append(dest_rel)
-              pins_path.write_text(json.dumps(pins, indent=2) + '\n')
-              print(f'Applied and registered {dest_rel}', flush=True)
-          else:
-              rev = subprocess.run(['git', '-C', str(work), 'apply', '--reverse', '--check', str(nabu_patch)], capture_output=True, text=True)
-              if rev.returncode == 0:
-                  print('mesa-turnip-a640-trace-guard.patch already applied upstream; skipping', flush=True)
+          # Apply nabu A640 trace guard (optional) and A640 8/16-bit PhysicalStorageBuffer floor patch (required),
+          # registering applied patches so mesa_patch_identity.py accepts them.
+          for rel_name, required in (
+              ('patches/mesa-turnip-a640-trace-guard.patch', False),
+              ('patches/mesa-turnip-a640-storage-8-16.patch', True),
+          ):
+              nabu_patch = device / rel_name
+              if not nabu_patch.is_file():
+                  raise SystemExit(f'Missing nabu Mesa patch: {nabu_patch}')
+              fwd = subprocess.run(['git', '-C', str(work), 'apply', '--check', str(nabu_patch)], capture_output=True, text=True)
+              if fwd.returncode == 0:
+                  subprocess.run(['git', '-C', str(work), 'apply', str(nabu_patch)], check=True)
+                  dest_rel = 'patches/mesa/' + nabu_patch.name
+                  shutil.copyfile(nabu_patch, root / dest_rel)
+                  pins['patches'].append(dest_rel)
+                  pins_path.write_text(json.dumps(pins, indent=2) + '\n')
+                  print(f'Applied and registered {dest_rel}', flush=True)
               else:
-                  print('mesa-turnip-a640-trace-guard.patch not applicable on current Mesa (Adreno740 provides NativeAdrenoTrace.h); skipping', flush=True)
+                  rev = subprocess.run(['git', '-C', str(work), 'apply', '--reverse', '--check', str(nabu_patch)], capture_output=True, text=True)
+                  if rev.returncode == 0:
+                      print(f'{nabu_patch.name} already applied upstream; skipping', flush=True)
+                  elif required:
+                      raise SystemExit(f'Required nabu Mesa patch failed to apply ({nabu_patch.name}): {fwd.stderr}')
+                  else:
+                      print(f'{nabu_patch.name} not applicable on current Mesa; skipping', flush=True)
           PY
 
       - name: Fetch pinned metal2vulkan source
