@@ -181,14 +181,14 @@ void probeMdssAndMdp() {
         const uint32_t b = kIntfs[i].off;
         intfEn[i] = rd32(mdp, b + 0x00u);
         intfLine0[i] = rd32(mdp, b + 0xb0u);
-        intfFrame0[i] = rd32(mdp, b + 0xb4u);
+        intfFrame0[i] = rd32(mdp, b + 0xacu);
     }
     IODelay(20000);
     for (unsigned i = 0; i < 2u; ++i) {
         const uint32_t b = kIntfs[i].off;
         const uint32_t cfg = rd32(mdp, b + 0x04u);
         const uint32_t line1 = rd32(mdp, b + 0xb0u);
-        const uint32_t frame1 = rd32(mdp, b + 0xb4u);
+        const uint32_t frame1 = rd32(mdp, b + 0xacu);
         if ((intfEn[i] | cfg | intfLine0[i] | intfFrame0[i] | line1 | frame1) == 0u) {
             continue;
         }
@@ -233,13 +233,13 @@ void probeAppsSmmu() {
         return;
     }
 
-    const uint32_t cr0 = rd32(smmu, 0x000u);
+    // Avoid reading +0x000 (sCR0): on SM8150 apps_smmu that read hung the caller thread.
     const uint32_t idr0 = rd32(smmu, 0x020u);
     const uint32_t idr1 = rd32(smmu, 0x024u);
     const uint32_t idr2 = rd32(smmu, 0x028u);
     const uint32_t gfsr = rd32(smmu, 0x048u);
-    IOLog("NabuDpu5: smmu cr0=0x%x idr0=0x%x idr1=0x%x idr2=0x%x gfsr=0x%x\n",
-          (unsigned)cr0, (unsigned)idr0, (unsigned)idr1, (unsigned)idr2, (unsigned)gfsr);
+    IOLog("NabuDpu5: smmu idr0=0x%x idr1=0x%x idr2=0x%x gfsr=0x%x\n",
+          (unsigned)idr0, (unsigned)idr1, (unsigned)idr2, (unsigned)gfsr);
 
     uint32_t numSmrg = idr0 & 0xffu;
     if (numSmrg > 128u) numSmrg = 128u;

@@ -32,6 +32,9 @@ extern "C" void nabu_backlight_probe(void);
 extern "C" void nabu_battery_probe(void);
 extern "C" void nabu_buttons_probe(void);
 extern "C" void nabu_dpu5_probe(void);
+extern "C" void nabu_dpu5_backend_init(void);
+extern "C" volatile uint32_t native_legacy_direct[14];
+extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" void native_keystore_probe(void);
 extern "C" bool nabu_touch_publish(IOService *platform);
 extern "C" void nabu_cpufreq_start(void);
@@ -426,12 +429,15 @@ static void nabuDesktopHeartbeat(void *, wait_result_t) {
         nabuGopSnapshot(info, submits, fence);
         uint32_t hw = 0, jobs = 0, oldest = 0, sched = 0, rptr = 0, wptr = 0, pollTicks = 0, irqFences = 0;
         nabu_a640_diag_snapshot(&hw, &jobs, &oldest, &sched, &rptr, &wptr, &pollTicks, &irqFences);
-        printf("nabu-heartbeat: tick=%u swaps=%u validated=%u rejected=%u transfers=%u state=%u ws=%u ws_fence=%u issued=%u retired=%u epoch=%u hw=%u jobs=%u oldest=%u sched=%u rptr=%u wptr=%u poll=%u irqs=%u\n",
+        printf("nabu-heartbeat: tick=%u swaps=%u validated=%u rejected=%u transfers=%u state=%u ws=%u ws_fence=%u issued=%u retired=%u epoch=%u hw=%u jobs=%u oldest=%u sched=%u rptr=%u wptr=%u poll=%u irqs=%u dpu_flips=%u dpu_maps=%u dpu_fail=%u dpu_late=%u dpu_state=%x\n",
                tick, native_legacy_retirement_calls, native_legacy_swap_validation_calls,
                native_legacy_swap_rejected_count, native_legacy_transfer_calls,
                info.detail_state, submits, fence, info.global_submitted,
                info.global_retired, info.recovery_epoch,
-               hw, jobs, oldest, sched, rptr, wptr, pollTicks, irqFences);
+               hw, jobs, oldest, sched, rptr, wptr, pollTicks, irqFences,
+               (unsigned)native_legacy_direct[0], (unsigned)native_legacy_direct[1],
+               (unsigned)native_legacy_direct[2], (unsigned)native_legacy_direct[3],
+               (unsigned)native_ufs_dpu_state);
     }
     thread_terminate(current_thread());
 }
@@ -633,6 +639,7 @@ void native_legacy_display_late_probe(void) {
     nabu_battery_probe();
     nabu_buttons_probe();
     nabu_dpu5_probe();
+    nabu_dpu5_backend_init();
 #endif
     native_keystore_probe();
     if (IOService *res = IOService::getResourceService()) {

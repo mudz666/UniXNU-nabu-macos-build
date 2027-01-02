@@ -705,6 +705,130 @@ def patch_sm8150_ufs(src_dir):
         '    if (false) IOLog ("%u %x %x",',
         'NativeUfs.cpp macos manifest log',
     )
+    # SM8150 DPU 5.0 apps_smmu CB2 takeover (SIDs 0x800/0xc00, ACTLR 0x103, TCR walk 0x400,
+    # polled CFRE without CFIE, skip +0x000 sCR0 read which hangs SM8150 apps_smmu).
+    cpp = replace_exact(
+        cpp,
+        '    native_ufs_dpu_smmu[1] = read32 (s, 0x0);',
+        '    native_ufs_dpu_smmu[1] = 0;',
+        'NativeUfs.cpp skip apps_smmu sCR0 read',
+    )
+    cpp = replace_exact(
+        cpp,
+        '((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)',
+        '((smr ^ (k == 0 ? 0x800U : 0xc00U)) & 0x7fff & ~mask)',
+        'NativeUfs.cpp SM8150 display SIDs',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  const uint32_t old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};\n'
+        '  gDpuLiveCb = cb;\n'
+        '  const uint32_t tcr2Val = (outputSize < 5U ? outputSize : 5U) | (7U << 15);\n'
+        '  write32 (cb, 0x20, static_cast<uint32_t> (pa)); write32 (cb, 0x24, static_cast<uint32_t> (pa >> 32));\n'
+        '  // TCR2 (PASIZE bits 2:0, SEP bits 17:15): SEP=7 zero-extends upstream 32-bit addresses so 0x80000000..0xffffffff\n'
+        '  // stay in TTBR0\'s 32-bit range (avoiding level-0 sign-extension faults on splash fetches).\n'
+        '  write32 (cb, 0x10, tcr2Val);\n'
+        '  write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1\n'
+        '  write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable\n'
+        '  __asm__ volatile ("dsb sy" ::: "memory");\n'
+        '  volatile uint32_t *c = native_ufs_dpu_check;\n'
+        '  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);\n'
+        '  const auto undo = [&] (uint32_t why) {\n'
+        '    write32 (cb, 0x0, oldSctlr);\n'
+        '    __asm__ volatile ("dsb sy; isb" ::: "memory");\n'
+        '    write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);\n'
+        '    const uint32_t fsr = read32 (cb, 0x58);\n'
+        '    if (fsr & (1U << 30)) write32 (cb, 0x8, 1);        // RESUME: terminate a stalled transaction\n'
+        '    if (fsr & kDpuFaults) write32 (cb, 0x58, fsr);     // write one to clear\n'
+        '    dpuTlbFlush (cb);\n'
+        '    native_ufs_dpu_state = why;\n'
+        '  };\n'
+        '  if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23))) {undo (0xdead0003U); return;}   // the bank ignores our writes\n'
+        '  if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}\n'
+        '  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display\n'
+        '  __asm__ volatile ("dsb sy; isb" ::: "memory");\n'
+        '  // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the display\'s own fetches for 50 ms (6 frames\n'
+        '  // at 120 Hz) and turn translation off again at the first fault.\n'
+        '  uint32_t fsr = 0, us = 0;\n'
+        '  for (; us < 50000; us += 500) {\n'
+        '    fsr = read32 (cb, 0x58);\n'
+        '    if (fsr & kDpuFaults) break;\n'
+        '    IODelay (500);\n'
+        '  }',
+        '  const uint32_t old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};\n'
+        '  const uint32_t oldActlr = read32 (cb, 0x4);\n'
+        '  gDpuLiveCb = cb;\n'
+        '  const uint32_t tcr2Val = (outputSize < 5U ? outputSize : 5U) | (7U << 15);\n'
+        '  write32 (cb, 0x4, 0x103U);                          // SM8150 QSMMUv500 display ACTLR\n'
+        '  write32 (cb, 0x20, static_cast<uint32_t> (pa)); write32 (cb, 0x24, static_cast<uint32_t> (pa >> 32));\n'
+        '  // TCR2 (PASIZE bits 2:0, SEP bits 17:15): SEP=7 zero-extends upstream 32-bit addresses so 0x80000000..0xffffffff\n'
+        '  // stay in TTBR0\'s 32-bit range (avoiding level-0 sign-extension faults on splash fetches).\n'
+        '  write32 (cb, 0x10, tcr2Val);\n'
+        '  write32 (cb, 0x30, 32U | (1U << 23) | 0x400U);      // T0SZ 32, NS/inner-NC/outer-WBWA walks (0x400), 4 KiB granule, no TTBR1\n'
+        '  write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable\n'
+        '  __asm__ volatile ("dsb sy" ::: "memory");\n'
+        '  volatile uint32_t *c = native_ufs_dpu_check;\n'
+        '  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);\n'
+        '  const auto undo = [&] (uint32_t why) {\n'
+        '    write32 (cb, 0x0, oldSctlr);\n'
+        '    __asm__ volatile ("dsb sy; isb" ::: "memory");\n'
+        '    write32 (cb, 0x4, oldActlr);\n'
+        '    write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);\n'
+        '    const uint32_t fsr = read32 (cb, 0x58);\n'
+        '    if (fsr & (1U << 30)) write32 (cb, 0x8, 1);        // RESUME: terminate a stalled transaction\n'
+        '    if (fsr & kDpuFaults) write32 (cb, 0x58, fsr);     // write one to clear\n'
+        '    dpuTlbFlush (cb);\n'
+        '    native_ufs_dpu_state = why;\n'
+        '  };\n'
+        '  if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23) | 0x400U)) {undo (0xdead0003U); return;}   // the bank ignores our writes\n'
+        '  if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}\n'
+        '  write32 (cb, 0x0, 1U | (1U << 5));                  // SCTLR: M, CFRE (polled faults, no CFIE)\n'
+        '  __asm__ volatile ("dsb sy; isb" ::: "memory");\n'
+        '  // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the display\'s own fetches for 50 ms (6 frames\n'
+        '  // at 120 Hz) and turn translation off again at the first fault.\n'
+        '  uint32_t fsr = 0, us = 0;\n'
+        '  for (; us < 50000; us += 500) {\n'
+        '    fsr = read32 (cb, 0x58);\n'
+        '    if (fsr & kDpuFaults) break;\n'
+        '    nabuBusyWaitUs (500);\n'
+        '  }',
+        'NativeUfs.cpp SM8150 dpuEnable ACTLR/TCR/CFRE/busywait',
+    )
+    cpp = replace_exact(
+        cpp,
+        '    write32 (gDpuCb, 0x30, 32U | (1U << 23));\n'
+        '    write32 (gDpuCb, 0x38, 0x44U);\n'
+        '    __asm__ volatile ("dsb sy" ::: "memory");\n'
+        '    const uint32_t fsr = read32 (gDpuCb, 0x58);\n'
+        '    if (fsr & (1U << 30)) write32 (gDpuCb, 0x8, 1U);\n'
+        '    if (fsr & kDpuFaults) write32 (gDpuCb, 0x58, fsr);\n'
+        '    (void) dpuTlbFlush (gDpuCb);\n'
+        '    write32 (gDpuCb, 0x0, 1U | (1U << 5) | (1U << 6));',
+        '    write32 (gDpuCb, 0x4, 0x103U);\n'
+        '    write32 (gDpuCb, 0x30, 32U | (1U << 23) | 0x400U);\n'
+        '    write32 (gDpuCb, 0x38, 0x44U);\n'
+        '    __asm__ volatile ("dsb sy" ::: "memory");\n'
+        '    const uint32_t fsr = read32 (gDpuCb, 0x58);\n'
+        '    if (fsr & (1U << 30)) write32 (gDpuCb, 0x8, 1U);\n'
+        '    if (fsr & kDpuFaults) write32 (gDpuCb, 0x58, fsr);\n'
+        '    (void) dpuTlbFlush (gDpuCb);\n'
+        '    write32 (gDpuCb, 0x0, 1U | (1U << 5));',
+        'NativeUfs.cpp SM8150 rearm ACTLR/TCR/CFRE',
+    )
+    cpp = replace_exact(
+        cpp,
+        '    } else if (scanout) {\n'
+        '      native_ufs_dpu_state = 0xdead0001U;\n'
+        '    }',
+        '    } else if (scanout) {\n'
+        '      native_ufs_dpu_state = 0xdead0001U;\n'
+        '    }\n'
+        '    printf ("NativeUfs: DPU SMMU found=%08x smr=%08x s2cr=%08x cbar=%08x cba2r=%08x sctlr=%08x state=%08x fsr=%08x\\n",\n'
+        '            found, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[6],\n'
+        '            native_ufs_dpu_smmu[7], native_ufs_dpu_smmu[8],\n'
+        '            native_ufs_dpu_smmu[9], native_ufs_dpu_state, native_ufs_dpu_check[3]);',
+        'NativeUfs.cpp DPU SMMU breadcrumb',
+    )
     # Keep the upstream export window closed. The nabu writer claims only its
     # two slots, after the writable Data store has proved its own boundaries.
     headers = Path(__file__).resolve().parents[1] / 'ufs'
