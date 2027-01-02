@@ -98,11 +98,12 @@ public:
         IOHIDDevice::free();
     }
 
-    void sendReport(uint8_t bits) {
+    bool sendReport(uint8_t bits) {
         IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withBytes(&bits, 1, kIODirectionNone);
-        if (!buf) return;
-        (void)handleReport(buf, kIOHIDReportTypeInput, 0);
+        if (!buf) return false;
+        const IOReturn status = handleReport(buf, kIOHIDReportTypeInput, 0);
         buf->release();
+        return status == kIOReturnSuccess;
     }
 };
 
@@ -165,6 +166,7 @@ void buttonsThread(void *, wait_result_t) {
           apidPon, apidGpio6);
 
     uint8_t lastReport = 0;
+    unsigned ponFailures = 0, gpioFailures = 0;
     bool pwrLatched = false;
     uint64_t pwrPressAtMs = 0;
 
@@ -178,12 +180,21 @@ void buttonsThread(void *, wait_result_t) {
             if (spmi.read8(apidPon, kRegRtSts, &sts)) {
                 pwrRaw = (sts & kPonKpdpwrBit) != 0;
                 volDown = (sts & kPonResinBit) != 0;
+                ponFailures = 0;
+            } else if (ponFailures < 2u) {
+                ++ponFailures;
+                pwrRaw = pwrLatched;
+                volDown = (lastReport & 4u) != 0;
             }
         }
         if (apidGpio6 != NabuSpmi::kInvalidApid) {
             uint8_t sts = 0;
             if (spmi.read8(apidGpio6, kRegRtSts, &sts)) {
                 volUp = (sts & 0x01u) == 0;  // active-low
+                gpioFailures = 0;
+            } else if (gpioFailures < 2u) {
+                ++gpioFailures;
+                volUp = (lastReport & 2u) != 0;
             }
         }
 
@@ -202,8 +213,7 @@ void buttonsThread(void *, wait_result_t) {
             (volUp ? 0x02u : 0u) |
             (volDown ? 0x04u : 0u));
 
-        if (report != lastReport) {
-            hid->sendReport(report);
+        if (report != lastReport && hid->sendReport(report)) {
             lastReport = report;
         }
 

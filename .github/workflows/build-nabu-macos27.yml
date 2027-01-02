@@ -44,6 +44,15 @@ on:
         description: Existing run ID to reuse adreno-metal-plugin-macos27 artifact from (skips adreno-metal job)
         required: false
         default: ""
+      gpu_default:
+        description: Default boot entry (HakiOS requires a compatible optional pair)
+        type: choice
+        options: [m2v, hackios]
+        default: m2v
+      hakios_pair:
+        description: "Optional nabu-hakios-macos27 artifact run ID and manifest SHA256, separated by :"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -341,6 +350,22 @@ jobs:
           fi
           xcodebuild -version
 
+      - name: Check nabu host protocols and GPU menu
+        run: |
+          set -euo pipefail
+          python3 device/tools/test_nabu_gpu_menu.py
+          for test in power protocols; do
+            xcrun --sdk macosx clang++ -std=c++17 -Wall -Wextra -Werror "device/tools/test_nabu_${test}.cpp" -o "$RUNNER_TEMP/nabu-$test"
+            "$RUNNER_TEMP/nabu-$test"
+          done
+          xcrun --sdk macosx clang++ -std=c++17 -Wall -Wextra -Werror device/tools/test_nabu_hakios.cpp device/gpu/hakios/nabu_transport.cpp -o "$RUNNER_TEMP/nabu-hakios"
+          "$RUNNER_TEMP/nabu-hakios"
+          mkdir -p "$RUNNER_TEMP/hakios-transport"
+          for unit in nabu_transport nabu_iokit; do
+            xcrun --sdk macosx clang++ -arch arm64e -std=c++17 -O2 -fPIC -c "device/gpu/hakios/$unit.cpp" -o "$RUNNER_TEMP/hakios-transport/$unit.o"
+          done
+          xcrun libtool -static -o "$RUNNER_TEMP/hakios-transport/libNabuHakios.a" "$RUNNER_TEMP/hakios-transport/"*.o
+
       - name: Configure and fetch
         env:
           MODE: ${{ inputs.display_mode }}
@@ -395,6 +420,29 @@ jobs:
           ./unixnu build kernel --os "$UNIXNU_CI_OS"
           cmp device/gpu/upstream/Adreno6xx/NativeAdrenoABI.h "$WORK/tree/drivers/Adreno740/NativeAdrenoABI.h"
           df -h "$GITHUB_WORKSPACE"
+
+      - name: Prepare optional A640 boot menu
+        if: ${{ !inputs.compile_only && inputs.display_mode != 'cpu' && (inputs.hakios_pair != '' || inputs.gpu_default == 'hackios') }}
+        env:
+          PAIR: ${{ inputs.hakios_pair }}
+          REQUESTED: ${{ inputs.gpu_default }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "$RUNNER_TEMP/hakios.XXXXXXXX")"
+          if [[ "$PAIR" =~ ^([0-9]+):([0-9a-f]{64})$ ]]; then
+            run_id="${BASH_REMATCH[1]}"
+            expected="${BASH_REMATCH[2]}"
+            if gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n nabu-hakios-macos27 -D "$dest" &&
+               [[ "$(shasum -a 256 "$dest/nabu-abi.json" | cut -d' ' -f1)" == "$expected" ]]; then
+              echo "NABU_GPU_MENU=$PWD/device/tools/nabu_gpu_menu.py" >> "$GITHUB_ENV"
+              echo "NABU_HAKIOS_DIR=$dest" >> "$GITHUB_ENV"
+              echo "NABU_GPU_DEFAULT=$REQUESTED" >> "$GITHUB_ENV"
+              python3 device/tools/nabu_gpu_menu.py hook scripts/unixnu/payload.py
+              exit 0
+            fi
+          fi
+          echo "::warning::Nabu GPU requested=$REQUESTED selected=m2v reason=missing or unverified HakiOS pair"
 
       - name: Build payload (with 85 GiB macOS Data seed)
         if: ${{ !inputs.compile_only }}

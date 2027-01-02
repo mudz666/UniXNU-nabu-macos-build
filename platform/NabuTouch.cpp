@@ -561,7 +561,9 @@ class NabuTouchHid : public IOHIDDevice {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   char containerUuid[37] = {};
   uint64_t readyDeadline = 0;
-  bool pointerDown = false;
+  int pointerId = -1;
+  bool waitForLift = false;
+  bool releasePending = false;
   uint16_t lastPtrX = 800, lastPtrY = 1280;
 #endif
 #if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
@@ -690,7 +692,7 @@ class NabuTouchHid : public IOHIDDevice {
   }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-  void sendPointerReport(uint8_t buttons, uint16_t x, uint16_t y)
+  bool sendPointerReport(uint8_t buttons, uint16_t x, uint16_t y)
   {
     unsigned char report[5] = {
       buttons,
@@ -713,6 +715,7 @@ class NabuTouchHid : public IOHIDDevice {
       TLOG("HID pointer report err #%u btn=%u x=%u y=%u result=%#x drv=%d",
            reportLogCount, buttons, x, y, static_cast<unsigned>(result), eventDriverFound ? 1 : 0);
     }
+    return result == kIOReturnSuccess;
   }
 #endif
 
@@ -722,9 +725,28 @@ class NabuTouchHid : public IOHIDDevice {
     // Check eventDriver attachment (logs once), but never block reports forever:
     // once either eventDriver is attached or 15s elapsed since start(), always dispatch.
     if (!hasEventDriver() && mach_absolute_time() < readyDeadline) { return; }
+    // Slot order can change when another contact lands. A drag belongs to
+    // the original controller ID until it lifts, never to its replacement.
+    if (releasePending) {
+      if (!sendPointerReport(0x00, lastPtrX, lastPtrY)) return;
+      pointerId = -1;
+      releasePending = false;
+    }
+    if (!frame.count) waitForLift = false;
+    if (waitForLift) return;
+    unsigned primary = 0;
+    if (pointerId >= 0) {
+      while (primary < frame.count && frame.ids[primary] != pointerId) ++primary;
+      if (primary == frame.count) {
+        waitForLift = frame.count != 0;
+        releasePending = !sendPointerReport(0x00, lastPtrX, lastPtrY);
+        if (!releasePending) pointerId = -1;
+        return;
+      }
+    }
     if (frame.count > 0) {
-      const uint32_t tx = static_cast<uint32_t>(frame.xs[0]);
-      const uint32_t ty = static_cast<uint32_t>(frame.ys[0]);
+      const uint32_t tx = static_cast<uint32_t>(frame.xs[primary]);
+      const uint32_t ty = static_cast<uint32_t>(frame.ys[primary]);
       uint16_t x, y;
       if (nabuTouchRotate270()) {
         // Portrait (tx: 0..1599, ty: 0..2559) -> Landscape 270 (lx = ty: 0..2559, ly = 1599 - tx: 0..1599)
@@ -736,18 +758,15 @@ class NabuTouchHid : public IOHIDDevice {
         x = static_cast<uint16_t>(tx);
         y = static_cast<uint16_t>(ty);
       }
-      const bool wasDown = pointerDown;
-      lastPtrX = x;
-      lastPtrY = y;
-      pointerDown = true;
-      if (!wasDown) {
+      if (pointerId < 0) {
         // Position cursor at (x, y) before asserting Left Button so hover/Dock targets see it first.
         sendPointerReport(0x00, x, y);
       }
-      sendPointerReport(0x01, x, y);
-    } else if (pointerDown) {
-      pointerDown = false;
-      sendPointerReport(0x00, lastPtrX, lastPtrY);
+      if (sendPointerReport(0x01, x, y)) {
+        pointerId = frame.ids[primary];
+        lastPtrX = x;
+        lastPtrY = y;
+      }
     }
 #else
     if (!hasEventDriver()) { return; }
@@ -801,13 +820,24 @@ class NabuTouchHid : public IOHIDDevice {
   {
     NabuTouchHid *self = OSDynamicCast(NabuTouchHid, owner);
     if (self) { (void)self->hasEventDriver(); }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (self && self->releasePending &&
+        self->sendPointerReport(0x00, self->lastPtrX, self->lastPtrY)) {
+      self->pointerId = -1;
+      self->releasePending = false;
+    }
+#endif
     return kIOReturnSuccess;
   }
 
 public:
   void probeEventDriver()
   {
-    if (!eventDriverFound && inputLoop) {
+    bool needed = !eventDriverFound;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    needed = needed || releasePending;
+#endif
+    if (needed && inputLoop) {
       inputLoop->runAction(&NabuTouchHid::probeDriverAction, this);
     }
   }
@@ -1070,6 +1100,13 @@ void touchThread(void *, wait_result_t)
         } else if (wdtPattern && ++wdtRun > 10) {
           TLOG("firmware reset pattern; downloading again");
           wdtRun = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+          if (lastFingers) {
+            Frame released{};
+            hid->deliver(released);
+            lastFingers = 0;
+          }
+#endif
           if (!ntDownload(fw)) { TLOG("re-download failed; stopped"); return; }
         }
       }

@@ -17,6 +17,7 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include "NabuSpmi.h"
+#include "NabuPowerReadings.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -49,8 +50,9 @@ class NabuBattery : public IOPMPowerSource {
     uint16_t apidChgr = NabuSpmi::kInvalidApid;
     bool published = false;
     bool loggedInitial = false;
-    bool haveValidSoc = false;
-    uint8_t lastRawSoc = 0;
+    uint16_t apidRtc = NabuSpmi::kInvalidApid;
+    uint16_t apidHistory = NabuSpmi::kInvalidApid;
+    unsigned historyCountdown = 0;
     int lastRootAc = -1;
 
     void setNum(const char *key, int64_t value) {
@@ -75,14 +77,37 @@ class NabuBattery : public IOPMPowerSource {
         OSSafeReleaseNULL(sym);
     }
 
+    void pollHistory() {
+        if (apidHistory == NabuSpmi::kInvalidApid || historyCountdown) {
+            if (historyCountdown) --historyCountdown;
+            return;
+        }
+        historyCountdown = 59; // SDAM history changes slowly. Read every five minutes.
+        NabuGaugeHistory history{};
+        if (nabu_read_gauge_history([this](uint32_t addr, uint8_t *out, unsigned n) {
+                return (addr >> 8) == 0xb1u &&
+                    NabuSpmi::shared().readBytes(apidHistory, static_cast<uint8_t>(addr), out, n);
+            }, &history)) {
+            setNum("CycleCount", history.cycle_count);
+            setNum("NabuLearnedCapacityMah", history.learned_capacity_mah);
+        }
+    }
+
     void pollOnce() {
         NabuSpmi &spmi = NabuSpmi::shared();
+        pollHistory();
+        uint32_t seconds = 0;
+        if (apidRtc != NabuSpmi::kInvalidApid &&
+            nabu_read_rtc([this](uint32_t addr, uint8_t *out, unsigned n) {
+                return addr == 0x6048u && NabuSpmi::shared().readBytes(apidRtc, 0x48u, out, n);
+            }, &seconds)) {
+            setNum("NabuRtcSeconds", seconds);
+        }
 
         // PM8150B FG Gen4 BATT_MONOTONIC_SOC (0x4009 primary, 0x400A shadow):
         // Use atomic 2-byte SPMI bulk read and retry until b0 == b1 (matching Linux qcom_bms/qcom_fg.c).
         // Never take min(b0, b1) which can under-report if shadow bytes disagree.
         uint8_t b0 = 0, b1 = 0;
-        bool socReadOk = false;
         bool socMatched = false;
         unsigned socTries = 0;
         for (unsigned t = 0; t < 5u; ++t) {
@@ -92,7 +117,6 @@ class NabuBattery : public IOPMPowerSource {
                 IODelay(100);
                 continue;
             }
-            socReadOk = true;
             b0 = static_cast<uint8_t>(raw16 & 0xffu);
             b1 = static_cast<uint8_t>((raw16 >> 8) & 0xffu);
             if (b0 == b1) {
@@ -101,19 +125,10 @@ class NabuBattery : public IOPMPowerSource {
             }
             IODelay(200);
         }
-        if (!socReadOk) {
+        if (!socMatched) {
             return;
         }
-        uint32_t rawSoc = b0;
-        if (socMatched) {
-            lastRawSoc = b0;
-            haveValidSoc = true;
-        } else if (haveValidSoc) {
-            rawSoc = lastRawSoc;
-        } else {
-            // Prefer primary BATT_MONOTONIC_SOC (0x09) over min(b0, b1) if shadow never matched.
-            rawSoc = b0;
-        }
+        const uint32_t rawSoc = b0;
         uint32_t pct = 0;
         if (rawSoc == 0u) {
             pct = 0u;
@@ -124,15 +139,15 @@ class NabuBattery : public IOPMPowerSource {
             if (pct > 100u) pct = 100u;
         }
 
-        uint32_t mv = 3800u;
+        uint32_t mv = 0;
         int32_t ma = 0;
+        bool gotV = false, gotI = false;
         if (apidInfo != NabuSpmi::kInvalidApid) {
             uint16_t rawV = 0, rawVCp = 0;
-            bool gotV = false;
             for (unsigned t = 0; t < 5u; ++t) {
                 if (spmi.read16(apidInfo, 0xA0u, &rawV)) {
-                    gotV = true;
-                    if (spmi.read16(apidInfo, 0xA6u, &rawVCp) && rawV == rawVCp) break;
+                    gotV = spmi.read16(apidInfo, 0xA6u, &rawVCp) && rawV == rawVCp;
+                    if (gotV) break;
                 }
                 IODelay(100);
             }
@@ -140,11 +155,10 @@ class NabuBattery : public IOPMPowerSource {
                 mv = static_cast<uint32_t>((static_cast<uint64_t>(rawV) * 122070ULL) / 1000000ULL);
             }
             uint16_t rawI = 0, rawICp = 0;
-            bool gotI = false;
             for (unsigned t = 0; t < 5u; ++t) {
                 if (spmi.read16(apidInfo, 0xA2u, &rawI)) {
-                    gotI = true;
-                    if (spmi.read16(apidInfo, 0xA8u, &rawICp) && rawI == rawICp) break;
+                    gotI = spmi.read16(apidInfo, 0xA8u, &rawICp) && rawI == rawICp;
+                    if (gotI) break;
                 }
                 IODelay(100);
             }
@@ -182,8 +196,8 @@ class NabuBattery : public IOPMPowerSource {
             uint8_t chgSts = 0;
             if (spmi.read8(apidChgr, 0x06u, &chgSts)) {
                 const uint8_t st = chgSts & 0x07u;
-                charging = external && (st <= 4u);
-                full = external && (st == 5u || pct == 100u);
+                charging = external && st >= 1u && st <= 4u;
+                full = external && st == 5u;
             }
         } else {
             charging = external && (pct < 100u);
@@ -198,8 +212,8 @@ class NabuBattery : public IOPMPowerSource {
         setFlag("FullyCharged", full);
         setCurrentCapacity(pct);
         setMaxCapacity(100u);
-        setVoltage(mv);
-        setAmperage(ma);
+        if (gotV) setVoltage(mv);
+        if (gotI) setAmperage(ma);
         setAtWarnLevel(!external && pct <= 10u);
         setAtCriticalLevel(!external && pct <= 2u);
         setTimeRemaining(0xffff);
@@ -210,7 +224,7 @@ class NabuBattery : public IOPMPowerSource {
         setNum("AppleRawMaxCapacity", kDesignCapacityMah);
         setNum("NominalChargeCapacity", kDesignCapacityMah);
         setNum("MaximumCapacityPercent", 100);
-        setNum("InstantAmperage", ma);
+        if (gotI) setNum("InstantAmperage", ma);
         setNum("PermanentFailureStatus", 0);
         setStr(kIOPMPSBatteryHealthKey, "Good");
         setStr("Manufacturer", "Sunwoda");
@@ -276,6 +290,8 @@ public:
         apidTemp = spmi.findApid(kPpidFgTemp);
         apidMisc = spmi.findApid(kPpidSmbMisc);
         apidChgr = spmi.findApid(kPpidSmbChgr);
+        apidRtc = spmi.findApid(0x060u);
+        apidHistory = spmi.findApid(0x0b1u);
         if (apidSoc == NabuSpmi::kInvalidApid) {
             IOLog("NabuBattery: PM8150B FG SOC PPID 0x240 not found\n");
             return false;

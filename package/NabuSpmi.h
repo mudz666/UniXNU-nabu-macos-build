@@ -66,6 +66,16 @@ public:
         return found;
     }
 
+    bool readBytes(uint16_t apid, uint8_t reg, uint8_t *out, unsigned count) {
+        if (!out || apid >= kMaxApid || !count || count > 4u || reg + count > 256u)
+            return false;
+        uint32_t data = 0;
+        if (!readRaw(apid, reg, count, &data)) return false;
+        for (unsigned i = 0; i < count; ++i)
+            out[i] = static_cast<uint8_t>(data >> (8u * i));
+        return true;
+    }
+
     bool read8(uint16_t apid, uint8_t reg, uint8_t *out) {
         if (!out || apid >= kMaxApid) return false;
         uint32_t rdata = 0;

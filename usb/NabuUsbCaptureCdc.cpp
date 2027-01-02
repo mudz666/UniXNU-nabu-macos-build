@@ -752,6 +752,14 @@ ep0_setup(void)
 			resp = 1;
 			break;
 		case 9: /* SET_CONFIGURATION */
+			if (rt != 0 || idx != 0 || len != 0 || val > 1) {
+				stall = true;
+				break;
+			}
+			if (g_ep_active[3]) {
+				ep_end_transfer(3, g_bulk_rsc);
+				g_bulk_busy = false;
+			}
 			g_configured = val;
 			if (val != 0) {
 				enable_data_endpoints();
@@ -996,6 +1004,7 @@ handle_device_event(uint32_t ev)
 		g_bulk_enabled = false;
 		g_configured = 0;
 		disable_data_endpoints();
+		g_data_eps_programmed = false;
 		if (g_ep0_state != kEp0Setup) {
 			ep0_restart();
 		}

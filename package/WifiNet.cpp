@@ -833,6 +833,7 @@ int apple80211(bool set, apple80211req &rq) {
             if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs,
                                                       fresh > 0, mhz, frequencies, now)) {
                 if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+                if (!gCachedScan) return ENOMEM;
                 gScanning = 1;
                 gScanCursor = 0;
                 gResultsShown = 24;

@@ -63,8 +63,9 @@ static inline bool sheng_wifi_air_recent(uint64_t at_ms, uint64_t now_ms)
 static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum sheng_wifi_link link, uint64_t link_ms, bool held,
                                           const uint32_t *mhz, size_t count, uint64_t now_ms)
 {
-    if (link == ShengWifiLinkNone || !held) return true;
+    if (link == ShengWifiLinkNone) return true;
     if (link == ShengWifiLinkJoining || link_ms < SHENG_WIFI_LINK_SETTLE_MS) return false;
+    if (!held) return true;
     if (sheng_wifi_air_recent(air->every_ms, now_ms)) return false;
     if (!count) return true;
     for (size_t i = 0; i < count; ++i) {
