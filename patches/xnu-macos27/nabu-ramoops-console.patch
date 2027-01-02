@@ -15,7 +15,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 7aae936..4464a44 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -141,6 +141,203 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+@@ -141,6 +141,225 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
  extern bool console_mirror;
  bool console_mirror = false;
  
@@ -57,6 +57,22 @@ index 7aae936..4464a44 100644
 +static uint8_t nabu_rs_genpoly[17];
 +static char nabu_ramoops_early[16384];
 +static uint32_t nabu_ramoops_early_len = 0;
++extern void nabu_capture_append(const char *, unsigned);
++void nabu_usb_console_enable(void);
++static unsigned nabu_usb_console_enabled;
++
++void
++nabu_usb_console_enable(void)
++{
++	if (__atomic_exchange_n(&nabu_usb_console_enabled, 1, __ATOMIC_ACQ_REL)) {
++		return;
++	}
++	uint32_t n = __atomic_load_n(&nabu_ramoops_early_len, __ATOMIC_ACQUIRE);
++	if (n > sizeof(nabu_ramoops_early)) {
++		n = sizeof(nabu_ramoops_early);
++	}
++	nabu_capture_append((const char *)nabu_ramoops_early, n);
++}
 +
 +static inline uint32_t
 +nabu_rs_modnn(uint32_t x)
@@ -206,6 +222,12 @@ index 7aae936..4464a44 100644
 +void
 +nabu_ramoops_putc(char c)
 +{
++	if (__atomic_load_n(&nabu_usb_console_enabled, __ATOMIC_ACQUIRE)) {
++		nabu_capture_append(&c, 1);
++		if (!__atomic_load_n(&nabu_ramoops_ready, __ATOMIC_ACQUIRE)) {
++			return;
++		}
++	}
 +	if (!__atomic_load_n(&nabu_ramoops_ready, __ATOMIC_ACQUIRE)) {
 +		uint32_t idx = __atomic_fetch_add(&nabu_ramoops_early_len, 1, __ATOMIC_RELAXED);
 +		if (idx < sizeof(nabu_ramoops_early)) {
@@ -219,7 +241,7 @@ index 7aae936..4464a44 100644
  LCK_GRP_DECLARE(console_lck_grp, "console");
  
  /* If the NMI string is entered into the console, the system will enter the debugger. */
-@@ -270,6 +467,7 @@ _cnputc(char c, bool poll)
+@@ -270,6 +489,7 @@ _cnputc(char c, bool poll)
  	if (console_mirror) {
  		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
  	}
@@ -227,7 +249,7 @@ index 7aae936..4464a44 100644
  }
  
  /**
-@@ -285,5 +483,10 @@ _cnputs(char *c, int size, bool poll)
+@@ -285,5 +505,10 @@ _cnputs(char *c, int size, bool poll)
  {
  	if (disableConsoleOutput) {
 +		if (c != NULL) {
@@ -238,7 +260,7 @@ index 7aae936..4464a44 100644
  		return;
  	}
  
-@@ -530,5 +733,10 @@ console_write(char *str, int size)
+@@ -530,5 +755,10 @@ console_write(char *str, int size)
  {
  	if (disableConsoleOutput) {
 +		if (str != NULL) {
@@ -249,7 +271,7 @@ index 7aae936..4464a44 100644
  		return;
  	}
  
-@@ -618,6 +826,7 @@ void
+@@ -618,6 +848,7 @@ void
  console_write_unbuffered(char c)
  {
  	if (disableConsoleOutput) {
@@ -261,10 +283,15 @@ diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
 index c90e6ad..ab7ab32 100644
 --- a/pexpert/arm/pe_init.c
 +++ b/pexpert/arm/pe_init.c
-@@ -561,6 +561,13 @@ PE_create_console(void)
+@@ -561,6 +561,18 @@ PE_create_console(void)
  	 */
  	check_for_panic_log();
  
++	uint32_t usb_console = 0;
++	if (PE_parse_boot_argn("nabu-usb-cdc-log", &usb_console, sizeof(usb_console)) && usb_console == 1) {
++		extern void nabu_usb_console_enable(void);
++		nabu_usb_console_enable();
++	}
 +	uint32_t nabu_ramoops = 1;
 +	PE_parse_boot_argn("nabu-ramoops", &nabu_ramoops, sizeof(nabu_ramoops));
 +	if (nabu_ramoops) {

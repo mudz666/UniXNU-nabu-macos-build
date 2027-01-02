@@ -412,6 +412,23 @@ void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_fallbacks = native_legacy_gpu_fallbacks + 1;
 }
 
+// Diagnostic boots only. Sample independently of the swap callback so an
+// idle desktop, a stopped display queue and a busy GPU lock are distinguishable.
+static void nabuDesktopHeartbeat(void *, wait_result_t) {
+    for (unsigned tick = 1; tick <= 180; ++tick) {
+        IOSleep(5000);
+        NativeAdrenoSurfaceFenceInfo info;
+        uint32_t submits, fence;
+        nabuGopSnapshot(info, submits, fence);
+        printf("nabu-heartbeat: tick=%u swaps=%u validated=%u rejected=%u transfers=%u state=%u ws=%u ws_fence=%u issued=%u retired=%u epoch=%u\n",
+               tick, native_legacy_retirement_calls, native_legacy_swap_validation_calls,
+               native_legacy_swap_rejected_count, native_legacy_transfer_calls,
+               info.detail_state, submits, fence, info.global_submitted,
+               info.global_retired, info.recovery_epoch);
+    }
+    thread_terminate(current_thread());
+}
+
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes = reinterpret_cast<const unsigned char *>(display);
     uint64_t current = 0, pending = 0;
@@ -706,6 +723,14 @@ void native_legacy_display_late_probe(void) {
                         activeLegacyDisplay = display;
                         activeGOPNub = nub;
                         startGpuPresenter(parent, nub);
+                        unsigned diagnostics = 0;
+                        PE_parse_boot_argn("nabu-ramoops", &diagnostics, sizeof(diagnostics));
+                        if (diagnostics == 1) {
+                            thread_t worker = nullptr;
+                            const kern_return_t kr = kernel_thread_start(nabuDesktopHeartbeat, nullptr, &worker);
+                            if (kr == KERN_SUCCESS) thread_deallocate(worker);
+                            printf("nabu-heartbeat: start=%d\n", kr);
+                        }
                         native_legacy_stage = 10;
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);

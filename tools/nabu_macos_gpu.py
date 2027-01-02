@@ -28,6 +28,9 @@ def configure(src, mode, diagnostics):
         body = replace_once(body, '"fb-gpu=1"', '"fb-gpu=0"')
     if diagnostics:
         body = replace_once(body, '"nabu-ramoops=0"', '"nabu-ramoops=1"')
+        body = replace_once(body, '"nabu-usb=1", "nabu-usb-vbus=2"',
+                            '"nabu-usb=0", "nabu-usb-vbus=0", "nabu-usb-cdc-log=1", '
+                            '"nabu-usb-cdc-log-init=1", "nabu-usb-cdc-log-smmu=1"')
     result = head + marker + body
     payload = tomllib.loads(result)['os_overrides'][PROFILE]['payload']
     runtime = payload['runtime']

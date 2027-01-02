@@ -7,6 +7,7 @@ on:
         description: macOS 26 runner label (use macos-26-intel if macos-26 queue is busy)
         type: choice
         options:
+          - macos-latest
           - macos-26
           - macos-26-intel
         default: macos-26
@@ -32,7 +33,7 @@ on:
         options: [desktop, handoff, cpu]
         default: desktop
       desktop_diagnostics:
-        description: Enable the existing ramoops console for a diagnostic boot
+        description: Enable USB CDC console + ramoops and disable USB host/VBUS
         type: boolean
         default: false
       compile_only:
@@ -355,6 +356,38 @@ jobs:
           ./unixnu defconfig "$DEFCONFIG" -D "$UNIXNU_DEVICE" --os "$UNIXNU_CI_OS"
           ./unixnu fetch --os "$UNIXNU_CI_OS"
 
+      - name: Check Apple Clang driver warning support
+        run: |
+          set -euo pipefail
+          probe=(xcrun clang++ -x c++ -fsyntax-only -Werror -Wunknown-warning-option)
+          "${probe[@]}" /dev/null
+          if "${probe[@]}" -Wno-unnecessary-virtual-specifier /dev/null; then
+            exit 0
+          fi
+          # Xcode 26.3 rejects this newer warning group. Keep -Werror intact.
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          flag = "-Wno-unnecessary-virtual-specifier"
+          for root in (Path("scripts"), Path(os.environ["UNIXNU_DEVICE"]) / "scripts"):
+              for path in sorted(root.glob("*")):
+                  if path.suffix not in {".py", ".sh"} or not path.is_file():
+                      continue
+                  src = path.read_text(encoding="utf-8")
+                  if flag not in src:
+                      continue
+                  # Python argument lists (including the last item) and XNU flag strings.
+                  updated = src.replace(f"'{flag}',", "").replace(f", '{flag}']", "]")
+                  updated = updated.replace(f" {flag} ", " ")
+                  if flag in updated:
+                      raise SystemExit(f"Review warning flag syntax in {path}")
+                  if path.suffix == ".py":
+                      compile(updated, str(path), "exec")
+                  path.write_text(updated, encoding="utf-8", newline="\n")
+                  print(f"Removed unsupported {flag} from {path}")
+          PY
+
       - name: Build kernel
         run: |
           WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
@@ -451,21 +484,45 @@ jobs:
           ls -lh "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
           shasum -a 256 "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz"
 
-      - name: Upload private build bundle
+      - name: Check CDC and A640 linkage and encrypt the device bundle
+        if: ${{ !inputs.compile_only }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          data = Path("out/nabu/macos-27.3-26C5035r/nabu_macos_4k/kernel/kernel.macho").read_bytes()
+          for token in (b"NABU USB CDCLOG", b"nabu-usb-cdc-log", b"conflicting USB roles", b"nabu-desktop:", b"nabu-heartbeat:"):
+              if token not in data:
+                  raise SystemExit("Missing USB or A640 diagnostic marker")
+          PY
+          cat > "$RUNNER_TEMP/recipient.pem" <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIDBzCCAe+gAwIBAgIQUvmu/TjcNaVIgvl6ansV4zANBgkqhkiG9w0BAQsFADAbMRkwFwYDVQQD
+          DBBuYWJ1LXVzYi1tdWR6NjY2MB4XDTI3MDEwMTE0MDM0OFoXDTI5MDEwMTE0MTM0OFowGzEZMBcG
+          A1UEAwwQbmFidS11c2ItbXVkejY2NjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAMfr
+          pTmIHATni9EiYZ0LNJ9T1dma6brUC88yMjZQXCXrfQAWpi/rkYCDUo6+BtqM5BYmXVayXynnymt3
+          nkRYcuc95+0f59ONtaStsJdxyZIfKgXVkDV/SOkh5IEijZn890lZczJ4WVeNizp1Q+05csglKu/a
+          5uOymmG8C9JaKBhCpgxyF9xPz/AjlycYTsAhXOCpjVHlKyDMp3b1+kVp++AEaYKNBSHFW8s31OG2
+          LCYY/ReT+LQNokKVPA7Bke9rHq8WvXXvhSIirGPj53hJtZ/Ie1JPl+wnCXmy4gKBZmgoPtixuQj3
+          eJO3BwY4gvyXaGBqcXhSL230RieHYo6xP10CAwEAAaNHMEUwDgYDVR0PAQH/BAQDAgQwMBQGA1Ud
+          JQQNMAsGCSsGAQQBgjdQATAdBgNVHQ4EFgQUQFI1/8CgKmE43IvR/COlqy5wMmYwDQYJKoZIhvcN
+          AQELBQADggEBAEnBAfY9Or7et9NL5rMpImOjWsj4jO3h8fGbAMr1qdK+SC4mT0luE7fmlBtlkF7d
+          63njunsdVpzjMPZFUGzLCLXWqimrlk/c6uceXtC0jFlr7uhWUE/BzRoyecYULuduWe96HeZh1smp
+          0TP144qdQV3+gmdpLyKMV/2Pe+NbNAECaZo1ARBEefXSQ5ycUoSdZp4MXDClDcQrJyrWf92lIGq9
+          GEv35NdQ98teM+BWEmUT1p6ShOpN8NP1GwjR7bxqLlCOlufblngjWGQowJEsOmUi13qq0EOZooMh
+          chmxDzcyO00iXZxN9vkA/BY7Tr99FAKO2sqgXDvsQrY8FeVgSV8=
+          -----END CERTIFICATE-----
+          PEM
+          "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-cbc -outform DER \
+            -in "$RUNNER_TEMP/nabu-macos27-bundle.tar.gz" \
+            -out "$RUNNER_TEMP/nabu-usb.cms" "$RUNNER_TEMP/recipient.pem"
+          shasum -a 256 "$RUNNER_TEMP/nabu-usb.cms"
+
+      - name: Upload encrypted USB build
         if: ${{ !inputs.compile_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: nabu-macos27-bundle
-          path: ${{ runner.temp }}/nabu-macos27-bundle.tar.gz
-          retention-days: 7
-
-      - name: Upload logs on failure
-        if: ${{ failure() && !inputs.compile_only }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: nabu-macos27-failure-logs
-          path: |
-            out/**/logs/*.log
-            build/**/*.log
-          if-no-files-found: ignore
+          name: nabu-usb-encrypted
+          path: ${{ runner.temp }}/nabu-usb.cms
+          if-no-files-found: error
           retention-days: 7
