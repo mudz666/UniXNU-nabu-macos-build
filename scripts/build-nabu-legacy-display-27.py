@@ -207,6 +207,73 @@ extern "C" void nabu_gop_close(IOService *service, IOService *client) {
 '''
 
 
+def patch_nabu_dpu5(source):
+    """Specialize the disposable GopFramebuffer tree, never the vendor checkout."""
+    marker = '// nabu: DPU5 backend owns CTL and VIG programming'
+    if marker in source:
+        require('0x15018' not in source and 'mdp[kCtlFlush' not in source,
+                'Incomplete nabu DPU5 patch')
+        return source
+
+    def change(old, new, count=1):
+        nonlocal source
+        require(source.count(old) == count, f'Review changed GopFramebuffer anchor: {old[:90]}')
+        source = source.replace(old, new)
+
+    change('static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;',
+           marker + '\n    static constexpr uint32_t kVig[2]={0x4000,0x6000},kBootIova=0x9c000000U,kBootStride=6400;')
+    change('!(native_ufs_dpu_state>>31)', 'native_ufs_dpu_state!=0x80000002U', 2)
+    change('if(ops->start && ops->start(ops->context,w,h,',
+           'if(ops->present && ops->pollLatched && ops->start && ops->start(ops->context,w,h,')
+    change('        // Multi-layer gating: requires active backend',
+           '''        if(!backendActive) {
+            loop->removeEventSource(latchTimer);
+            loop->removeEventSource(fenceTimer);
+            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+            mdp=nullptr;
+            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+        }
+        // Multi-layer gating: requires active backend''')
+    # Never consult SM8550 CTL before calling pollLatched, even for a trace field.
+    change('''        const uint32_t flush=mdp[kCtlFlush/4];
+        bool pending=(flush&0x3)!=0;''',
+           '''        bool pending=true;''')
+    change('traceId(latchRequest),flush,ns,shownSlot,pendingSlot',
+           'traceId(latchRequest),pending?3u:0u,ns,shownSlot,pendingSlot')
+    # An unsuccessful backend submission must not touch legacy MMIO or arm a latch.
+    change('        shownStride=effStride;', '')
+    change('                        lastBackendLayout=fl;', '                        shownStride=effStride;lastBackendLayout=fl;')
+    change('void flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr)',
+           'bool flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr)')
+    change('''                        return;
+                    }
+                    hasBackendLayout=false;''',
+           '''                        return true;
+                    }
+                    hasBackendLayout=false;''')
+    start = source.index('        if(ubwc.active) {\n            // Never scan out compressed UBWC pixels')
+    stop = source.index('    // Multi-layer DPU backend flip:', start)
+    require('mdp[kCtlFlush/4]=0x3;' in source[start:stop], 'Missing legacy flip fallback')
+    source = source[:start] + '''        return false;
+    }
+    void rejectNabuFlip(const OriginalLegacySwapRequest *request) {
+        native_legacy_direct[7]=native_legacy_direct[7]+1;
+        native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+        transferred=true;
+        finishTransfer(request,true,mach_absolute_time());
+    }
+''' + source[stop:]
+    for stride in ('stride', 'uint32_t(sourceStride)'):
+        call = f'flip(directSlots[slot].iova,{stride},&directSlots[slot])'
+        change(call + ';directBoot=false;',
+               'if(!' + call + ') {rejectNabuFlip(request);return;}\n' +
+               ('        ' if stride == 'stride' else '                ') + 'directBoot=false;')
+    change('        flip(bootIova,bootStride);', '        if(!flip(bootIova,bootStride))return;')
+    require('0x15018' not in source and 'kCtlFlush' not in source,
+            'Unexpected SM8550 CTL reference after nabu adaptation')
+    return source
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, default=Path.cwd())
@@ -339,7 +406,17 @@ public:
     (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
     # Compile NativeLegacyDisplay and verify its PAC vtable
-    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+    legacy = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    original = legacy.read_text()
+    patched = patch_nabu_dpu5(original)
+    if original != patched:
+        legacy.write_text(patched)
+    print('nabu: DPU5 backend-only flip/latch, no SM8550 CTL access', flush=True)
+    try:
+        print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+    finally:
+        if original != patched and legacy.read_text() == patched:
+            legacy.write_text(original)
     obj = OUT / 'NativeLegacyDisplay.o'
     raw = obj.read_bytes()
     symbols = object_symbols(raw)
@@ -687,6 +764,7 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
     (OUT / 'build-report.json').write_text(json.dumps(dict(
         page_size=PAGE_SIZE,
         source_sha256={source_name(p): sha(p) for p in sources},
+        compiled_display_source_sha256=hashlib.sha256(patched.encode()).hexdigest(),
         generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
         kernelcache_sha256=abi['kernelcache_sha256'],
         compiled_object_sha256=sha(obj),

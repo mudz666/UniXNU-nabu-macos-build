@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8150 DPU 5.0 zero-copy direct scanout backend for Xiaomi Pad 5 (nabu) on macOS 27.3.
 // Registers NativeDpuBackendOps with UniXNU GopFramebuffer/NativeLegacyDisplay when
-// `dpu-scanout=2` and ShengUfs apps_smmu CB2 takeover (`native_ufs_dpu_state >> 31`) succeed.
+// `dpu-scanout=2` and ShengUfs reports a successful apps_smmu bank takeover.
 // Baseline offsets and values verified against live nabu hardware capture (run 53253971055)
 // and buhuo666/xiaomi-pad5-nabu-ipad-os NabuDpuScanoutCore.cpp.
 #include "NativeDpuBackend.h"
@@ -64,6 +64,7 @@ struct Dpu5State {
     volatile uint32_t *mdss;
     bool registered;
     bool haveSubmitFrame;
+    bool loggedSubmit, loggedPoll;
     bool loggedFirstFlip;
     bool loggedFirstLatch;
     bool loggedFault;
@@ -73,6 +74,14 @@ struct Dpu5State {
 };
 
 static Dpu5State gState;
+
+// NativeLegacyDisplay also reads bit 31 directly. Leave it clear on failure.
+constexpr uint32_t kBackendFailure = 0x5ead0006u;
+constexpr bool bankReady(uint32_t state) {
+    return state == 0x80000002u;
+}
+static_assert(bankReady(0x80000002u) && !bankReady(0xdead0001u) &&
+              !bankReady(0u) && (kBackendFailure >> 31) == 0u, "DPU state encoding");
 static NativeDpuBackendOps gOps;
 
 inline uint32_t rd32(const Dpu5State *s, uint32_t off) {
@@ -157,6 +166,7 @@ bool dpu5Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
         return false;
     }
     s->haveSubmitFrame = false;
+    s->loggedSubmit = s->loggedPoll = false;
     s->loggedFirstFlip = false;
     s->loggedFirstLatch = false;
     s->loggedFault = false;
@@ -210,6 +220,10 @@ bool dpu5Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerC
     const uint32_t iova = layers[0].iova;
     const uint32_t stride = layers[0].stride & 0xffffu;
 
+    if (!s->loggedSubmit) {
+        s->loggedSubmit = true;
+        IOLog("NabuDpu5Backend: first submit iova=0x%x stride=%u\n", (unsigned)iova, (unsigned)stride);
+    }
     unsigned waited = 0;
     while ((rd32(s, kCtl0 + kCtlFlush) & 3u) != 0u && waited < 100u) {
         IODelay(20);
@@ -252,6 +266,10 @@ bool dpu5Blank(void *ctx, bool blankOn) {
 bool dpu5PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     auto *s = static_cast<Dpu5State *>(ctx);
     if (!s || !s->mdss) return false;
+    if (!s->loggedPoll) {
+        s->loggedPoll = true;
+        IOLog("NabuDpu5Backend: first poll\n");
+    }
     if ((rd32(s, kCtl0 + kCtlFlush) & 3u) != 0u) return false;
 
     uint32_t cur[2] = {0u, 0u};
@@ -270,6 +288,7 @@ bool dpu5PollLatched(void *ctx, uint64_t *outConfirmAbs) {
               (unsigned)fsr, (unsigned)s->lastIova, (unsigned)s->lastStride);
     }
 
+    if ((fsr & kDpuFaultMask) != 0u) return false;
     if (!s->loggedFirstLatch) {
         s->loggedFirstLatch = true;
         IOLog("NabuDpu5Backend: first latch ok fr=%u/%u fsr=0x%x\n",
@@ -295,7 +314,7 @@ extern "C" void nabu_dpu5_backend_init(void) {
     unsigned mode = 0u;
     PE_parse_boot_argn("dpu-scanout", &mode, sizeof(mode));
     const uint32_t smmuState = native_ufs_dpu_state;
-    if (mode < 2u || (smmuState >> 31) == 0u) {
+    if (mode < 2u || !bankReady(smmuState)) {
         IOLog("NabuDpu5Backend: inactive mode=%u smmu_state=0x%x\n",
               (unsigned)mode, (unsigned)smmuState);
         return;
@@ -305,7 +324,7 @@ extern "C" void nabu_dpu5_backend_init(void) {
     if (!mem) {
         IOLog("NabuDpu5Backend: MDSS memory descriptor failed @ 0x%llx\n",
               (unsigned long long)kMdssBase);
-        native_ufs_dpu_state = 0xdead0006u;
+        native_ufs_dpu_state = kBackendFailure;
         return;
     }
     IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
@@ -313,7 +332,7 @@ extern "C" void nabu_dpu5_backend_init(void) {
     if (!map) {
         IOLog("NabuDpu5Backend: MDSS map failed @ 0x%llx\n",
               (unsigned long long)kMdssBase);
-        native_ufs_dpu_state = 0xdead0006u;
+        native_ufs_dpu_state = kBackendFailure;
         return;
     }
 
@@ -324,7 +343,7 @@ extern "C" void nabu_dpu5_backend_init(void) {
         gState.mdssMap = nullptr;
         map->release();
         // Prevent NativeLegacyDisplay::startDirect() from touching SM8550 DPU 9.2 (0x15018).
-        native_ufs_dpu_state = 0xdead0006u;
+        native_ufs_dpu_state = kBackendFailure;
         IOLog("NabuDpu5Backend: disabled due to topology mismatch\n");
         return;
     }
@@ -353,7 +372,7 @@ extern "C" void nabu_dpu5_backend_init(void) {
         gState.mdss = nullptr;
         gState.mdssMap = nullptr;
         map->release();
-        native_ufs_dpu_state = 0xdead0006u;
+        native_ufs_dpu_state = kBackendFailure;
         IOLog("NabuDpu5Backend: registration failed\n");
     }
 }

@@ -758,6 +758,8 @@ def patch_sm8150_ufs(src_dir):
         '  }',
         '  const uint32_t old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};\n'
         '  const uint32_t oldActlr = read32 (cb, 0x4);\n'
+        '  const uint32_t oldCbar = read32 (smmu, 0x1008);\n'
+        '  write32 (smmu, 0x1008, kNabuCbar);\n'
         '  gDpuLiveCb = cb;\n'
         '  const uint32_t tcr2Val = (outputSize < 5U ? outputSize : 5U) | (7U << 15);\n'
         '  write32 (cb, 0x4, 0x103U);                          // SM8150 QSMMUv500 display ACTLR\n'
@@ -765,14 +767,15 @@ def patch_sm8150_ufs(src_dir):
         '  // TCR2 (PASIZE bits 2:0, SEP bits 17:15): SEP=7 zero-extends upstream 32-bit addresses so 0x80000000..0xffffffff\n'
         '  // stay in TTBR0\'s 32-bit range (avoiding level-0 sign-extension faults on splash fetches).\n'
         '  write32 (cb, 0x10, tcr2Val);\n'
-        '  write32 (cb, 0x30, 32U | (1U << 23) | 0x400U);      // T0SZ 32, NS/inner-NC/outer-WBWA walks (0x400), 4 KiB granule, no TTBR1\n'
-        '  write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable\n'
+        '  write32 (cb, 0x30, kNabuTcr);\n'
+        '  write32 (cb, 0x38, kNabuMair);\n'
         '  __asm__ volatile ("dsb sy" ::: "memory");\n'
         '  volatile uint32_t *c = native_ufs_dpu_check;\n'
         '  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);\n'
         '  const auto undo = [&] (uint32_t why) {\n'
         '    write32 (cb, 0x0, oldSctlr);\n'
         '    __asm__ volatile ("dsb sy; isb" ::: "memory");\n'
+        '    write32 (smmu, 0x1008, oldCbar);\n'
         '    write32 (cb, 0x4, oldActlr);\n'
         '    write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);\n'
         '    const uint32_t fsr = read32 (cb, 0x58);\n'
@@ -781,10 +784,12 @@ def patch_sm8150_ufs(src_dir):
         '    dpuTlbFlush (cb);\n'
         '    native_ufs_dpu_state = why;\n'
         '  };\n'
-        '  if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23) | 0x400U)) {undo (0xdead0003U); return;}   // the bank ignores our writes\n'
+        '  if (c[0] != static_cast<uint32_t> (pa) || c[1] != kNabuTcr ||\n'
+        '      read32 (smmu, 0x1008) != kNabuCbar || read32 (cb, 0x38) != kNabuMair) {undo (0xdead0003U); return;}   // the bank ignores our writes\n'
         '  if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}\n'
-        '  write32 (cb, 0x0, 1U | (1U << 5));                  // SCTLR: M, CFRE (polled faults, no CFIE)\n'
+        '  write32 (cb, 0x0, kNabuSctlr);\n'
         '  __asm__ volatile ("dsb sy; isb" ::: "memory");\n'
+        '  if (!nabuDpuEnabled (read32 (cb, 0))) {undo (0x5ead0007U); return;}\n'
         '  // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the display\'s own fetches for 50 ms (6 frames\n'
         '  // at 120 Hz) and turn translation off again at the first fault.\n'
         '  uint32_t fsr = 0, us = 0;\n'
@@ -806,14 +811,14 @@ def patch_sm8150_ufs(src_dir):
         '    (void) dpuTlbFlush (gDpuCb);\n'
         '    write32 (gDpuCb, 0x0, 1U | (1U << 5) | (1U << 6));',
         '    write32 (gDpuCb, 0x4, 0x103U);\n'
-        '    write32 (gDpuCb, 0x30, 32U | (1U << 23) | 0x400U);\n'
-        '    write32 (gDpuCb, 0x38, 0x44U);\n'
+        '    write32 (gDpuCb, 0x30, kNabuTcr);\n'
+        '    write32 (gDpuCb, 0x38, kNabuMair);\n'
         '    __asm__ volatile ("dsb sy" ::: "memory");\n'
         '    const uint32_t fsr = read32 (gDpuCb, 0x58);\n'
         '    if (fsr & (1U << 30)) write32 (gDpuCb, 0x8, 1U);\n'
         '    if (fsr & kDpuFaults) write32 (gDpuCb, 0x58, fsr);\n'
-        '    (void) dpuTlbFlush (gDpuCb);\n'
-        '    write32 (gDpuCb, 0x0, 1U | (1U << 5));',
+        '    if (!dpuTlbFlush (gDpuCb) || !imageMatches ()) {IOLockUnlock (gDpuLock); return false;}\n'
+        '    write32 (gDpuCb, 0x0, kNabuSctlr);',
         'NativeUfs.cpp SM8150 rearm ACTLR/TCR/CFRE',
     )
     cpp = replace_exact(
@@ -831,6 +836,56 @@ def patch_sm8150_ufs(src_dir):
         '            static_cast<unsigned> (native_ufs_dpu_state), static_cast<unsigned> (native_ufs_dpu_check[3]));',
         'NativeUfs.cpp DPU SMMU breadcrumb',
     )
+    # SM8150 display CB2 only. Share the register image across initial bind and rearm.
+    anchor = 'static bool dpuTlbSync (uintptr_t cb)'
+    cpp = replace_exact(cpp, anchor, """static constexpr uint32_t kNabuCbar = 0x0001f300U;
+static constexpr uint32_t kNabuTcr = 0x80800420U; // TG1=4K, EPD1, T0SZ=32
+static constexpr uint32_t kNabuMair = 0xff44U;
+static constexpr uint32_t kNabuSctlr = 0x1027U;
+static bool nabuDpuEnabled (uint32_t value)
+{
+  // ASIDPNE can read as zero.
+  return (value | 0x1000U) == kNabuSctlr;
+}
+""" + anchor, 'CB2 register image')
+    cpp = replace_exact(cpp, '  write32 (cb, 0x7f0, 0);   // TLBSYNC',
+                        '  __asm__ volatile ("dsb sy" ::: "memory");\n'
+                        '  write32 (cb, 0x7f0, ~0U);   // TLBSYNC', 'CB2 sync')
+    cpp = replace_exact(cpp, 'scanout && found != 0xffffffffU && bank < banks',
+                        'scanout && bank == 2U && bank < banks && native_ufs_dpu_smmu[8] == 1U',
+                        'CB2 VA64 only')
+    cpp = replace_exact(cpp, '0x1000 + gDpuBank * 4, 1U << 16);',
+                        '0x1000 + gDpuBank * 4, kNabuCbar);', 'CB2 resume CBAR')
+    cpp = replace_exact(cpp, '  bool ok = (smr == gDpuSmrValue',
+                        """  const auto imageMatches = [] () {
+    return read32 (gDpuSmmuBase, 0x1008) == kNabuCbar &&
+           read32 (gDpuSmmuBase, 0x1808) == 1U &&
+           read32 (gDpuCb, 0x30) == kNabuTcr && read32 (gDpuCb, 0x38) == kNabuMair &&
+           read32 (gDpuCb, 0x24) == static_cast<uint32_t> (gDpuL1Pa >> 32);
+  };
+  bool ok = (imageMatches () && smr == gDpuSmrValue""", 'verify resumed CB2')
+    cpp = replace_exact(cpp, '(sctlr & 1U) && ttbrLo ==', 'nabuDpuEnabled (sctlr) && ttbrLo ==',
+                        'verify resumed SCTLR')
+    cpp = replace_exact(cpp, '  if (!ok) {\n    write32 (gDpuSmmuBase,',
+                        '  if (!ok && (sctlr & 1U)) {IOLockUnlock (gDpuLock); return false;}\n'
+                        '  if (!ok) {\n    write32 (gDpuSmmuBase,', 'avoid rewriting live CB2')
+    cpp = replace_exact(cpp, 'ok = (read32 (gDpuCb, 0x0) & 1U) != 0U &&',
+                        'ok = nabuDpuEnabled (read32 (gDpuCb, 0x0)) &&', 'CB2 rearm readback')
+    anchor = '  gDpuSlotPages[slot] = count;\n  IOLockUnlock (gDpuLock);\n'
+    cpp = replace_exact(cpp, anchor + '  return synced ? iova : 0;',
+                        anchor + r"""  static unsigned loggedMap;
+  if (count && !__atomic_exchange_n (&loggedMap, 1U, __ATOMIC_RELAXED))
+    printf ("NativeUfs: first DPU map slot=%u pages=%u iova=%08x synced=%u\n",
+            slot, count, iova, static_cast<unsigned> (synced));
+  return synced ? iova : 0;""", 'first DPU map breadcrumb')
+    # NativeLegacyDisplay treats bit 31 as ready. Preserve the failure step
+    # without publishing that bit, including the two allocation failure sites.
+    for step, count in ((1, 1), (2, 2), (3, 1), (4, 1), (5, 1)):
+        prefix = 'native_ufs_dpu_state = ' if step <= 2 else 'undo ('
+        cpp = replace_exact(cpp, f'{prefix}0xdead000{step}U',
+                            f'{prefix}0x5ead000{step}U',
+                            f'NativeUfs.cpp DPU failure {step}', count)
+    cpp = cpp.replace('0xdead000n the step', '0x5ead000n the step')
     # Keep the upstream export window closed. The nabu writer claims only its
     # two slots, after the writable Data store has proved its own boundaries.
     headers = Path(__file__).resolve().parents[1] / 'ufs'
