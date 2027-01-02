@@ -880,7 +880,9 @@ bulk_complete(void)
 	g_log_cursor += sent;
 	g_log_sent += sent;
 	g_bulk_busy = false;
-	log_cdc("NABU USB CDCLOG bulk-done sent=%u status=%08x\n", sent, status);
+	if ((status & kTrbSizeTrbstsMask) != 0 || sent == 0) {
+		log_cdc("NABU USB CDCLOG bulk-done sent=%u status=%08x\n", sent, status);
+	}
 }
 
 static void

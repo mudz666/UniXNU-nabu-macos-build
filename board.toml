@@ -239,7 +239,7 @@ kernel_args = [
   "vsync=60", "vsync-fixed=1",
   "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
   "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
-  "nabu-touch=1", "nabu-rotate=270",
+  "nabu-touch=1", "nabu-rotate=0",
   "nabu-usb=1", "nabu-usb-vbus=2",
   "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
   "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1",

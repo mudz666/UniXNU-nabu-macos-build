@@ -401,6 +401,7 @@ jobs:
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           UNIXNU_GPU_BACKEND: m2v
+          NABU_DATA_SEED_USER_JSON: ${{ secrets.NABU_DATA_SEED_USER_JSON }}
         run: |
           set -euo pipefail
           WORK="out/nabu/macos-27.3-26C5035r/nabu_macos_4k"
@@ -447,12 +448,24 @@ jobs:
               mkdir -p "$(dirname "$SEED_OUT")"
               uuid="$(sed -n 's/^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="\([^"]*\)"$/\1/p' "$WORK/.config")"
               test -n "$uuid"
-              sudo python3 "$WORK/tree/scripts/make-macos-data-seed.py" \
-                out/ipsw/26C5035r/141-22233-021.dmg \
-                "$SEED_OUT" \
-                --gib 85 \
-                --volume-uuid "$uuid" \
-                --skip-setup
+              if [ -n "${NABU_DATA_SEED_USER_JSON:-}" ]; then
+                printf '%s' "$NABU_DATA_SEED_USER_JSON" | \
+                  sudo python3 "$WORK/tree/scripts/make-macos-data-seed.py" \
+                    out/ipsw/26C5035r/141-22233-021.dmg \
+                    "$SEED_OUT" \
+                    --gib 85 \
+                    --volume-uuid "$uuid" \
+                    --skip-setup \
+                    --user-stdin \
+                    --auto-login
+              else
+                sudo python3 "$WORK/tree/scripts/make-macos-data-seed.py" \
+                  out/ipsw/26C5035r/141-22233-021.dmg \
+                  "$SEED_OUT" \
+                  --gib 85 \
+                  --volume-uuid "$uuid" \
+                  --skip-setup
+              fi
               sudo chown -R "$(id -u):$(id -g)" "$WORK/runtime"
               ./unixnu build payload --os "$UNIXNU_CI_OS" --gpu-backend m2v
             else
