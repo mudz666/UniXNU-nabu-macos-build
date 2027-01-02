@@ -299,19 +299,13 @@ def patch_sm8150_ufs(src_dir):
     # 4. NativeUfs.cpp -> SM8150 compatible, stream 0x300, SMMU 0x100000, no 0x9e000, read-only, bring-up log
     cpp_path = src_dir / 'NativeUfs.cpp'
     cpp = cpp_path.read_text(encoding='utf-8')
-    # Add forward declaration so early callers (e.g. dpuEnable()) see nabuBusyWaitUs before its definition.
+    # Define counter-bounded nabuBusyWaitUs() once in global namespace (before dpuEnable() and before
+    # anonymous namespace blocks) so every caller resolves the single internal-linkage definition.
     cpp = replace_exact(
         cpp,
         '#include "WriteBooster.h"\n',
-        '#include "WriteBooster.h"\nstatic void nabuBusyWaitUs (uint32_t usec);\n',
-        'NativeUfs.cpp nabuBusyWaitUs forward declaration',
-    )
-    # Add counter-bounded nabuBusyWaitUs() helper (matches proven UniXNU-nabu; avoids IODelay/IOSleep
-    # timer-block hangs during early bsd_init before timer interrupts / powergate_latency are active).
-    cpp = replace_exact(
-        cpp,
-        '#include "RootTransportLayout.h"\n',
-        '#include "RootTransportLayout.h"\n'
+        '#include "WriteBooster.h"\n'
+        '#include <kern/clock.h>\n'
         'static void nabuBusyWaitUs (uint32_t usec)\n'
         '{\n'
         '  uint64_t deadline = 0;\n'
@@ -323,7 +317,7 @@ def patch_sm8150_ufs(src_dir):
         '    __asm__ __volatile__ ("yield");\n'
         '  }\n'
         '}\n',
-        'NativeUfs.cpp nabuBusyWaitUs helper',
+        'NativeUfs.cpp nabuBusyWaitUs global helper',
     )
     # In polling mode (!hostInterruptMode()), pause with nabuBusyWaitUs(2) instead of IODelay(2)
     # so early bring-up commands (NOP OUT, power query, TUR, GPT/manifest reads) never block on a timer.
