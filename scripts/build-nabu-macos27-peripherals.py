@@ -6,6 +6,7 @@ Compiles:
   - package/NabuBacklight.cpp    (KTZ8866 @ 0x11 on GENI I2C0 -> AppleARMBacklight)
   - package/NabuBattery.cpp      (PM8150B FG Gen4 + SMB5 -> IOPMPowerSource)
   - package/NabuButtons.cpp      (PM8150 PON + GPIO6 -> IOHIDDevice Consumer Control)
+  - package/NabuDpu5Probe.cpp    (read-only SM8150 DPU 5.0 + apps_smmu probe)
 
 Validates NabuButtonsHid vtable slot-for-slot and PAC diversity against
 scripts/hid-device-26C5035r.json, defers __DATA,__mod_init_func on all three C++
@@ -271,6 +272,18 @@ def main():
     btn_late = defer_mod_init(btn_cmd, cpp_rec['directory'], 'NabuButtons.cpp', btn_obj, out / 'NabuButtons.late.o', objcopy)
     target.check_object(btn_late.read_bytes(), 'NabuButtons.late.o')
     late_objs.append(btn_late)
+
+    # 3b. NabuDpu5Probe.cpp (read-only probe: no OSMetaClass, no global constructors)
+    dpu_src = pkg / 'NabuDpu5Probe.cpp'
+    require(dpu_src.is_file(), f'Missing {dpu_src}')
+    dpu_obj = out / 'NabuDpu5Probe.o'
+    dpu_cmd = build.compile_command(cpp_rec, dpu_src, dpu_obj, ['-I', str(pkg)], common_flags)
+    r = subprocess.run(dpu_cmd, cwd=cpp_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / 'NabuDpu5Probe.log').write_text(r.stdout, encoding='utf-8')
+    if r.returncode:
+        raise SystemExit('NabuDpu5Probe.cpp failed:\n' + r.stdout[-6000:])
+    target.check_object(dpu_obj.read_bytes(), 'NabuDpu5Probe.cpp')
+    late_objs.append(dpu_obj)
 
     # 4. Archive libNabuPeripherals.a
     archive = out / 'libNabuPeripherals.a'

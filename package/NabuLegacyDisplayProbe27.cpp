@@ -31,6 +31,7 @@ extern "C" void nabu_usb_probe(void);
 extern "C" void nabu_backlight_probe(void);
 extern "C" void nabu_battery_probe(void);
 extern "C" void nabu_buttons_probe(void);
+extern "C" void nabu_dpu5_probe(void);
 extern "C" void native_keystore_probe(void);
 extern "C" bool nabu_touch_publish(IOService *platform);
 extern "C" void nabu_cpufreq_start(void);
@@ -631,6 +632,7 @@ void native_legacy_display_late_probe(void) {
     nabu_backlight_probe();
     nabu_battery_probe();
     nabu_buttons_probe();
+    nabu_dpu5_probe();
 #endif
     native_keystore_probe();
     if (IOService *res = IOService::getResourceService()) {

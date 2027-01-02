@@ -241,7 +241,7 @@ kernel_args = [
   "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
   "nabu-touch=1", "nabu-rotate=0",
   "nabu-usb=1", "nabu-usb-vbus=2",
-  "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
+  "nabu-backlight=1", "nabu-dpu-probe=1", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
   "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1",
   # The A640 uses a single global retirement timeline. Poll without the
   # dual-ring IRQ hooks. GOP falls back to CPU copy until a client waits.
