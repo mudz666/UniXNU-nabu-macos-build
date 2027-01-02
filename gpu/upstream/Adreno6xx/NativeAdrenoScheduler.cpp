@@ -680,6 +680,16 @@ bool NativeAdrenoScheduler::capacity() const
     return liveJobs_ < NativeAdrenoAsyncMaxJobs;
 }
 
+bool NativeAdrenoScheduler::hasUnissuedJobs() const
+{
+    for (const Job &job : jobs_) {
+        if (job.accepted && !job.hardware) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool NativeAdrenoScheduler::rangeOutstanding(uint32_t first, uint32_t count) const
 {
     for (const Job &job : jobs_) {
