@@ -236,16 +236,14 @@ kernel_args = [
   "native-source-storage=1", "native-ufs-root=1",
   "data-persist=2", "no-blank=1",
   "aks=1", "aks-sls=3", "acm_fastsim=1", "fb-bgra=1", "fb-half=2",
-  "vsync=60", "vsync-fixed=1",
+  "vsync=120", "vsync-fixed=1",
   "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
   "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
-  "nabu-touch=1", "nabu-rotate=0",
+  "nabu-touch=1", "nabu-rotate=270",
+  "dpu-scanout=2", "dpu-vblank=1", "nabu-hw-cursor=1",
   "nabu-usb=1", "nabu-usb-vbus=2",
-  "nabu-backlight=1", "dpu-scanout=2", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
-  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1",
-  # The A640 uses a single global retirement timeline. Poll without the
-  # dual-ring IRQ hooks. GOP falls back to CPU copy until a client waits.
-  "fb-gpu=1", "gop-fence-irq=0", "early-retire=0",
+  "nabu-backlight=1", "nabu-battery=1", "nabu-fastchg=2", "nabu-buttons=1", "nabu-modem=2",
+  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1", "nabu-fb-coherent=0",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
   "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget",
 ]

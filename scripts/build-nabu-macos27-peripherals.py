@@ -3,6 +3,8 @@
 
 Compiles:
   - package/GeniI2c.c            (GENI I2C FIFO core)
+  - package/NabuPower.c          (SM8150 SMC PSCI PE_halt_restart shutdown/reboot)
+  - package/NabuFastCharge.cpp   (PM8150B USB-PD/PPS + LN8000 33W fast charge)
   - package/NabuBacklight.cpp    (KTZ8866 @ 0x11 on GENI I2C0 -> AppleARMBacklight)
   - package/NabuBattery.cpp      (PM8150B FG Gen4 + SMB5 -> IOPMPowerSource)
   - package/NabuButtons.cpp      (PM8150 PON + GPIO6 -> IOHIDDevice Consumer Control)
@@ -209,9 +211,32 @@ def main():
         raise SystemExit('GeniI2c.c failed:\n' + res.stdout[-6000:])
     target.check_object(geni_obj.read_bytes(), 'GeniI2c.c')
 
-    # 2. NabuBacklight.cpp & NabuBattery.cpp
+    # 1b. NabuPower.c (SM8150 SMC PSCI PE_halt_restart)
+    pwr_src = pkg / 'NabuPower.c'
+    require(pwr_src.is_file(), f'Missing {pwr_src}')
+    pwr_obj = out / 'NabuPower.o'
+    pwr_cmd = build.compile_command(c_rec, pwr_src, pwr_obj, ['-I', str(pkg)], ['-DXNU_TARGET_OS_OSX=1'])
+    res_pwr = subprocess.run(pwr_cmd, cwd=c_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / 'NabuPower.log').write_text(res_pwr.stdout, encoding='utf-8')
+    if res_pwr.returncode:
+        raise SystemExit('NabuPower.c failed:\n' + res_pwr.stdout[-6000:])
+    target.check_object(pwr_obj.read_bytes(), 'NabuPower.c')
+
+    # 2. NabuFastCharge.cpp (pure C++ helper, no OSMetaClass / __mod_init_func)
     common_flags = ['-DXNU_TARGET_OS_OSX=1', '-Wno-missing-designated-field-initializers']
-    late_objs = [geni_obj]
+    late_objs = [geni_obj, pwr_obj]
+    fc_src = pkg / 'NabuFastCharge.cpp'
+    require(fc_src.is_file(), f'Missing {fc_src}')
+    fc_obj = out / 'NabuFastCharge.o'
+    fc_cmd = build.compile_command(cpp_rec, fc_src, fc_obj, ['-I', str(pkg)], common_flags)
+    r = subprocess.run(fc_cmd, cwd=cpp_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / 'NabuFastCharge.log').write_text(r.stdout, encoding='utf-8')
+    if r.returncode:
+        raise SystemExit('NabuFastCharge.cpp failed:\n' + r.stdout[-6000:])
+    target.check_object(fc_obj.read_bytes(), 'NabuFastCharge.cpp')
+    late_objs.append(fc_obj)
+
+    # 3. NabuBacklight.cpp & NabuBattery.cpp
     for stem in ('NabuBacklight', 'NabuBattery'):
         src = pkg / f'{stem}.cpp'
         require(src.is_file(), f'Missing {src}')

@@ -185,6 +185,9 @@ public:
      * memory window. CPU Device accesses and GPU Normal NC accesses carry no
      * cached aliases. This does not enable cached RAM/IOSurface imports. */
     IOReturn importFirmwareScanout(IOMemoryDescriptor *,unsigned output_bits);
+    /* Board-only: import an IOMemoryDescriptor directly for kernel GPU blits
+     * (e.g. DPU flip targets as Normal NC or IOSurface sources matching CPU pmap cache mode). */
+    IOReturn importDescriptor(IOMemoryDescriptor *,unsigned output_bits,bool force_uncached,bool read_only);
     bool imported() const {return imported_!=nullptr;}
     NativeAdrenoCpuCacheMode cpuCacheMode() const {return cpu_cache_mode_;}
     bool cpuCacheCoherent() const {return cpu_cache_mode_==NativeAdrenoCpuCacheMode::Cached;}

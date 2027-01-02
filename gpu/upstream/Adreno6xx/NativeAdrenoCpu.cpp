@@ -7,6 +7,7 @@
 #include <pexpert/pexpert.h>
 extern "C" uint64_t gPhysBase,gPhysSize;
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
+extern "C" boolean_t pmap_valid_page(ppnum_t pn);
 /* The board diagnostic ABI retains these zero-valued counters. */
 extern "C" {volatile uint64_t native_adreno_cache_stats[5];}
 extern "C" {volatile uint64_t native_adreno_reassert_ticks;}
@@ -30,12 +31,17 @@ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 }
 NativeAdrenoCpuCacheMode NativeAdrenoQueryPageCacheMode(uint64_t physical)
 {
-    if((physical&4095) || physical<gPhysBase || physical-gPhysBase>=gPhysSize ||
-        gPhysSize-(physical-gPhysBase)<4096) {
+    if((physical&4095) || (physical>>12)>UINT32_MAX) {
+        return NativeAdrenoCpuCacheMode::Unknown;
+    }
+    const ppnum_t pn=(ppnum_t)(physical>>12);
+    const bool in_primary=(physical>=gPhysBase && physical-gPhysBase<gPhysSize &&
+        gPhysSize-(physical-gPhysBase)>=4096);
+    if(!in_primary && !pmap_valid_page(pn)) {
         return NativeAdrenoCpuCacheMode::Unknown;
     }
 
-    const unsigned attribute=pmap_cache_attributes((ppnum_t)(physical>>12))&VM_WIMG_MASK;
+    const unsigned attribute=pmap_cache_attributes(pn)&VM_WIMG_MASK;
     switch(attribute) {
         case VM_WIMG_COPYBACK:
         case VM_WIMG_INNERWBACK:

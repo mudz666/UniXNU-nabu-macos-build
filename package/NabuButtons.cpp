@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Xiaomi Pad 5 (nabu) Physical Buttons (PM8150 PON KPDPWR/RESIN + GPIO6 Vol+) HID Consumer Control driver.
-// Gated by nabu-buttons=1, strictly fail-safe. Uses read-only SPMI observer polling (25 ms).
+// Gated by nabu-buttons=1, strictly fail-safe. Uses read-only SPMI observer polling (12 ms, 2-sample debounce).
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -30,7 +30,7 @@ constexpr uint8_t kRegRtSts = 0x10u;
 constexpr uint8_t kPonKpdpwrBit = 1u << 0;
 constexpr uint8_t kPonResinBit = 1u << 1;
 
-constexpr uint32_t kPollMs = 25u;
+constexpr uint32_t kPollMs = 12u;
 constexpr uint64_t kPowerMinHoldMs = 420u;
 
 // 1-byte Consumer Control (0x0C) report:
@@ -169,34 +169,47 @@ void buttonsThread(void *, wait_result_t) {
     unsigned ponFailures = 0, gpioFailures = 0;
     bool pwrLatched = false;
     uint64_t pwrPressAtMs = 0;
+    bool volUpPrev = false;
+    bool volUpDebounced = false;
+    bool volDownPrev = false;
+    bool volDownDebounced = false;
 
     for (;;) {
         bool pwrRaw = false;
-        bool volDown = false;
-        bool volUp = false;
+        bool volDownRaw = volDownPrev;
+        bool volUpRaw = volUpPrev;
 
         if (apidPon != NabuSpmi::kInvalidApid) {
             uint8_t sts = 0;
             if (spmi.read8(apidPon, kRegRtSts, &sts)) {
                 pwrRaw = (sts & kPonKpdpwrBit) != 0;
-                volDown = (sts & kPonResinBit) != 0;
+                volDownRaw = (sts & kPonResinBit) != 0;
                 ponFailures = 0;
             } else if (ponFailures < 2u) {
                 ++ponFailures;
                 pwrRaw = pwrLatched;
-                volDown = (lastReport & 4u) != 0;
             }
         }
         if (apidGpio6 != NabuSpmi::kInvalidApid) {
             uint8_t sts = 0;
             if (spmi.read8(apidGpio6, kRegRtSts, &sts)) {
-                volUp = (sts & 0x01u) == 0;  // active-low
+                volUpRaw = (sts & 0x01u) == 0;  // active-low
                 gpioFailures = 0;
             } else if (gpioFailures < 2u) {
                 ++gpioFailures;
-                volUp = (lastReport & 2u) != 0;
             }
         }
+
+        // Require 2 consecutive matching polls (24 ms) for volume keys to reject
+        // single-sample SPMI 0x00 glitches (phantom Volume Up popup).
+        if (volUpRaw == volUpPrev) {
+            volUpDebounced = volUpRaw;
+        }
+        volUpPrev = volUpRaw;
+        if (volDownRaw == volDownPrev) {
+            volDownDebounced = volDownRaw;
+        }
+        volDownPrev = volDownRaw;
 
         const uint64_t t = nowMs();
         if (pwrRaw) {
@@ -210,8 +223,8 @@ void buttonsThread(void *, wait_result_t) {
 
         const uint8_t report = static_cast<uint8_t>(
             (pwrLatched ? 0x01u : 0u) |
-            (volUp ? 0x02u : 0u) |
-            (volDown ? 0x04u : 0u));
+            (volUpDebounced ? 0x02u : 0u) |
+            (volDownDebounced ? 0x04u : 0u));
 
         if (report != lastReport && hid->sendReport(report)) {
             lastReport = report;

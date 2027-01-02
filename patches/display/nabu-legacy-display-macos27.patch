@@ -1,0 +1,1268 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a43cdb4..8325eaf 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -21,6 +21,9 @@
+ #include <IOKit/IOInterruptEventSource.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
++#include <mach/thread_policy.h>
++extern "C" kern_return_t thread_policy_set(thread_t thread,thread_policy_flavor_t flavor,thread_policy_t policy_info,mach_msg_type_number_t count);
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/pwr_mgt/IOPMpowerState.h>
+ #include <libkern/c++/OSData.h>
+@@ -31,7 +34,6 @@
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/OSKextLib.h>
+-#include <kern/thread.h>
+ #endif
+ extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
+ extern "C" IOService *native_legacy_display_allocate(void);
+@@ -67,6 +69,20 @@ extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
+ extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
+ extern "C" void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
+ extern "C" uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
++extern "C" bool nabu_dpu5_flip_init(uint64_t gopBase, uint64_t gopBytes, uint64_t gopRowBytes) __attribute__((weak_import));
++extern "C" int nabu_dpu5_flip_acquire(volatile void **outVa, uint64_t *outBytes) __attribute__((weak_import));
++extern "C" bool nabu_dpu5_flip_commit(int bufIndex) __attribute__((weak_import));
++extern "C" void nabu_dpu5_flip_revert(void) __attribute__((weak_import));
++extern "C" void nabu_dpu5_format_status(char *buf, size_t bufLen) __attribute__((weak_import));
++extern "C" IOReturn native_adreno_wait_surface_producer(uint32_t timeout_us, uint32_t *captured_fence) __attribute__((weak_import));
++extern "C" IOReturn native_adreno_rotate_blit(IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
++                                              int dstBufIdx, uint32_t dstStride, uint64_t *outBlitUs) __attribute__((weak_import));
++extern "C" IOReturn native_adreno_rotate_blit_async(IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
++                                                    int dstBufIdx, uint32_t dstStride,
++                                                    void (*callback)(void *ctx, IOReturn status, int dstBufIdx, uint64_t blitUs),
++                                                    void *callbackCtx) __attribute__((weak_import));
++extern "C" volatile uint64_t nabu_gpu_hw_irq_count __attribute__((weak_import));
++extern "C" volatile uint32_t nabu_gpu_hw_irq_mode __attribute__((weak_import));
+ // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
+ // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
+ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
+@@ -343,6 +359,10 @@ extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t nits_q16) __attribute__(
+ // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
+ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
+ static bool gPanelBlanked=false;
++static bool noBlankWanted() {
++    uint32_t v=0;
++    return PE_parse_boot_argn("no-blank",&v,sizeof(v)) && v!=0;
++}
+ extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
+ extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+@@ -673,6 +693,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     // swap releases the frame shown before it, whose copy has finished (transferred held this one back); the offered frame itself stays
+     // in use until the next swap retires, so the compositor never writes a frame the GPU is still reading.
+     bool gpuRetired=false;
++    uint64_t nabuGpuBlitStartCnt=0;
+     // How a half-float surface is encoded (boot-arg fb-half=2: values already sRGB-encoded), as the GPU client converts it.
+     static uint32_t halfOfferFormat() {
+         unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
+@@ -1216,8 +1237,49 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             publishOneLayer();
+         }
+     }
++    uint64_t nabuGpuWaitCalls=0,nabuGpuWaitTimeouts=0,nabuGpuWaitTotalUs=0,nabuGpuWaitLastUs=0,nabuStatusSwaps=0;
++    uint64_t nabuCopyCalls=0,nabuCopyTotalUs=0,nabuCopyLastUs=0;
++    uint64_t nabuFlushTotalUs=0,nabuRotTotalUs=0,nabuMapTotalUs=0;
++    uint32_t nabuDirtyTilesLast=0;
++    uint64_t nabuGpuBlitOk=0,nabuGpuBlitTotalUs=0,nabuGpuBlitFail=0;
++    uint32_t nabuGpuBlitLastErr=0;
++    void publishNabuDpuStatus() {
++        if(!&nabu_dpu5_format_status)return;
++        char base[320];
++        base[0]='\0';
++        nabu_dpu5_format_status(base,sizeof(base));
++        const uint64_t avgUs=nabuGpuWaitCalls?(nabuGpuWaitTotalUs/nabuGpuWaitCalls):0ull;
++        const uint64_t copyAvgUs=nabuCopyCalls?(nabuCopyTotalUs/nabuCopyCalls):0ull;
++        const uint64_t flushAvgUs=nabuCopyCalls?(nabuFlushTotalUs/nabuCopyCalls):0ull;
++        const uint64_t rotAvgUs=nabuCopyCalls?(nabuRotTotalUs/nabuCopyCalls):0ull;
++        const uint64_t mapAvgUs=nabuCopyCalls?(nabuMapTotalUs/nabuCopyCalls):0ull;
++        const uint64_t gBlitAvgUs=nabuGpuBlitOk?(nabuGpuBlitTotalUs/nabuGpuBlitOk):0ull;
++        const uint64_t gpuIrq=(&nabu_gpu_hw_irq_count)?__atomic_load_n(&nabu_gpu_hw_irq_count,__ATOMIC_ACQUIRE):0ull;
++        const uint32_t gpuIrqMode=(&nabu_gpu_hw_irq_mode)?__atomic_load_n(&nabu_gpu_hw_irq_mode,__ATOMIC_ACQUIRE):0u;
++        char full[768];
++        snprintf(full,sizeof(full),"%s gpuWait=%llu gpuTo=%llu gpuUs=%llu gpuLastUs=%llu gpuIrq=%llu gpuIrqMode=%u copyUs=%llu copyLastUs=%llu flushUs=%llu rotUs=%llu mapUs=%llu dirtyTiles=%u vsW=%u vsA=%u hwVb=%u fbCoh=%u gBlit=%llu gBlitUs=%llu gBlitFail=%llu gBlitErr=0x%x",base,
++            (unsigned long long)nabuGpuWaitCalls,(unsigned long long)nabuGpuWaitTimeouts,
++            (unsigned long long)avgUs,(unsigned long long)nabuGpuWaitLastUs,
++            (unsigned long long)gpuIrq,gpuIrqMode,
++            (unsigned long long)copyAvgUs,(unsigned long long)nabuCopyLastUs,
++            (unsigned long long)flushAvgUs,(unsigned long long)rotAvgUs,(unsigned long long)mapAvgUs,
++            nabuDirtyTilesLast,
++            vsyncWanted()?1u:0u,vsyncArmed?1u:0u,gopHwVblank?1u:0u,nabuFbCoherentEnabled()?1u:0u,
++            (unsigned long long)nabuGpuBlitOk,(unsigned long long)gBlitAvgUs,
++            (unsigned long long)nabuGpuBlitFail,nabuGpuBlitLastErr);
++        setProperty("NabuDpuStatus",full);
++    }
+     void startDirect() {
+         unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
++        if(nabuRotate270Enabled()) {
++            if(mode>=2 && bootMapping && &nabu_dpu5_flip_init) {
++                PE_Video video={};
++                const uint64_t rowBytes=(!PE_current_console(&video) && video.v_rowBytes)?video.v_rowBytes:0ull;
++                nabu_dpu5_flip_init(bootMapping->getPhysicalAddress(),bootMapping->getLength(),rowBytes);
++            }
++            publishNabuDpuStatus();
++            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
++        }
+         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {
+             publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+         }
+@@ -2347,6 +2409,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const uint64_t now=mach_absolute_time();
+         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+         native_legacy_vsync_observed(1,vsyncHz);
++        {
++            static uint32_t vsLog;
++            const uint32_t n=__atomic_fetch_add(&vsLog,1u,__ATOMIC_RELAXED);
++            if(n<4)IOLog("nabu-fb: vsync-tick #%u hz=%u\n",n+1,vsyncHz);
++        }
+         vsyncNext+=vsyncInterval;
+         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
+@@ -2367,7 +2434,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+                 vsyncNext+=step;
+             }
+         }
+-        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
++        vsyncArmed=true;
++        if(gopHwVblank && &sheng_dpu_vblank_arm) {
++            sheng_dpu_vblank_arm(true);
++        }
++        vsyncTimer->wakeAtTime(vsyncNext);
+         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+     }
+     void startVsync() {
+@@ -2423,8 +2494,27 @@ public:
+         };
+         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+     }
++    static void onNabuGpuBlitDone(void *ctx,IOReturn status,int flipBuf,uint64_t blitUs) {
++        auto *self=static_cast<NativeLegacyDisplay *>(ctx);
++        if(self) {
++            self->nabuGpuBlitComplete(status,flipBuf,blitUs);
++            self->release();
++        }
++    }
++    void nabuGpuBlitComplete(IOReturn status,int flipBuf,uint64_t blitUs) {
++        struct Args {NativeLegacyDisplay *display;IOReturn status;int flipBuf;uint64_t blitUs;} args={this,status,flipBuf,blitUs};
++        IOWorkLoop *loop=getWorkLoop();
++        auto action=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
++            Args *a=static_cast<Args *>(a0);
++            a->display->finishNabuGpuBlit(a->status,a->flipBuf,a->blitUs);
++            return kIOReturnSuccess;
++        };
++        if(loop)loop->runAction(action,this,&args);else finishNabuGpuBlit(status,flipBuf,blitUs);
++    }
+     void free() override {
+         stopVsync();
++        freeRot270Pool();
++        freeRot270Dirty();
+         if(directPages){IOFreeData(directPages,size_t(directPagesCap?directPagesCap:8192u)*sizeof(uint64_t));directPages=nullptr;directPagesCap=0;}
+         if(ml) {
+             if(ml->planLock){IOSimpleLockFree(ml->planLock);ml->planLock=nullptr;}
+@@ -2502,6 +2592,7 @@ public:
+         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         directOn=false;gPanelBlanked=false;
++        if(&nabu_dpu5_flip_revert)nabu_dpu5_flip_revert();
+         if(logicalPM){PMstop();logicalPM=false;}
+         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
+     }
+@@ -2510,7 +2601,7 @@ public:
+     // port, so without it the user client's wait (selector 6) answers kIOReturnBusy forever and the compositor never presents. This is the
+     // original state setter (the virtual the original code calls with this same request shape) with only the powered word named.
+     void announcePoweredByFirmware() {
+-        OriginalLegacyStateRequest request={1,0,0,1,1,{}};
++        OriginalLegacyStateRequest request={0,1,0,1,1,{}};
+         applyStateRequest(&request,false);
+     }
+     bool start(IOService *provider) override {
+@@ -2641,15 +2732,26 @@ public:
+         return true;
+     }
+     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
+-        if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
++        if(!logicalPM){IOLog("nabu-fb: power-early ordinal=%lu\n",ordinal);return IOMobileFramebufferLegacy::setPowerState(ordinal,device);}
+         if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
+         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
+         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+         if(status==kIOReturnSuccess) {
+-            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}
++            if(ordinal==0){
++                if(!noBlankWanted()){
++                    __atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);
++                    if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
++                }
++            }
+             else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
+         }
+-        native_legacy_pm_observed(4,status,ordinal);return status;
++        native_legacy_pm_observed(4,status,ordinal);
++        {
++            static uint32_t pmLog;
++            const uint32_t n=__atomic_fetch_add(&pmLog,1u,__ATOMIC_RELAXED);
++            if(n<12)IOLog("nabu-fb: power #%u ordinal=%lu status=0x%x\n",n+1,ordinal,(unsigned)status);
++        }
++        return status;
+     }
+     // The explicit offline system-client experiment publishes only the real
+     // GOP mode. Unknown backend calls retain their stop-with-caller guards.
+@@ -2696,6 +2798,15 @@ public:
+     // previous frame until the user touched it again). A retirement inside a kick only asks the running kick to loop.
+     bool kicking=false,rekick=false;
+     void kickSwapQueue() override {
++        {
++            static uint32_t kqLog;
++            const uint32_t n=__atomic_fetch_add(&kqLog,1u,__ATOMIC_RELAXED);
++            if(n<12) {
++                const OriginalLegacySwapRequest *req=pendingSwapRequest();
++                IOLog("nabu-fb: kick-q #%u vsyncW=%u req=%p val=%u xfer=%u\n",
++                      n+1,(unsigned)vsyncWanted(),req,(unsigned)(req && isValidated(req)),(unsigned)transferred);
++            }
++        }
+         armVsync();
+         if(kicking){rekick=true;return;}
+         kicking=true;
+@@ -2708,6 +2819,548 @@ public:
+     }
+     // Multi-layer direct scanout execution path. Returns true when handled (flipped, blanked, deferred on fence,
+     // or retired); returns false ONLY when a single BGRA/RGhA layer failed direct mapping and may safely use CPU/GPU fallback.
++    int8_t nabuRotate270Cached=-1;
++    bool nabuRotate270Enabled() {
++        int8_t cached=__atomic_load_n(&nabuRotate270Cached,__ATOMIC_ACQUIRE);
++        if(cached<0) {
++            unsigned rot=0;PE_parse_boot_argn("nabu-rotate",&rot,sizeof(rot));
++            cached=(rot==270u)?1:0;
++            __atomic_store_n(&nabuRotate270Cached,cached,__ATOMIC_RELEASE);
++        }
++        return cached!=0;
++    }
++    int8_t nabuGpuRot270Cached=-1;
++    bool nabuGpuRot270Enabled() {
++        int8_t cached=__atomic_load_n(&nabuGpuRot270Cached,__ATOMIC_ACQUIRE);
++        if(cached<0) {
++            uint32_t en=nabuRotate270Enabled()?1u:0u;
++            PE_parse_boot_argn("gpu-rot270",&en,sizeof(en));
++            cached=(en!=0u)?1:0;
++            __atomic_store_n(&nabuGpuRot270Cached,cached,__ATOMIC_RELEASE);
++        }
++        return cached!=0;
++    }
++    int8_t nabuGpuRotAsyncCached=-1;
++    bool nabuGpuRotAsyncEnabled() {
++        int8_t cached=__atomic_load_n(&nabuGpuRotAsyncCached,__ATOMIC_ACQUIRE);
++        if(cached<0) {
++            uint32_t en=1u;
++            PE_parse_boot_argn("gpu-rot-async",&en,sizeof(en));
++            cached=(en!=0u)?1:0;
++            __atomic_store_n(&nabuGpuRotAsyncCached,cached,__ATOMIC_RELEASE);
++        }
++        return cached!=0;
++    }
++    int8_t nabuFbCoherentCached=-1;
++    bool nabuFbCoherentEnabled() {
++        int8_t cached=__atomic_load_n(&nabuFbCoherentCached,__ATOMIC_ACQUIRE);
++        if(cached<0) {
++            uint32_t ownedCoh=0;
++            PE_parse_boot_argn("gpu-owned-coherent",&ownedCoh,sizeof(ownedCoh));
++            uint32_t fbCoh=(ownedCoh==1u)?1u:0u;
++            if(fbCoh) {
++                PE_parse_boot_argn("nabu-fb-coherent",&fbCoh,sizeof(fbCoh));
++            }
++            cached=(fbCoh!=0u)?1:0;
++            __atomic_store_n(&nabuFbCoherentCached,cached,__ATOMIC_RELEASE);
++        }
++        return cached!=0;
++    }
++    static constexpr uint32_t kRot270DirtyWidth=2560u;
++    static constexpr uint32_t kRot270DirtyHeight=1600u;
++    static constexpr uint32_t kRot270DirtyWordsPerWorker=64u;
++    static constexpr uint32_t kRot270DirtyWordsPerBuf=256u;
++    static constexpr size_t kRot270DirtyBytes=3u*kRot270DirtyWordsPerBuf*sizeof(uint64_t);
++    struct Rot270Job {
++        volatile void *dstBase;
++        uint64_t dstStride;
++        const void *srcBase;
++        uint64_t srcStride;
++        uint64_t srcBytes;
++        uint8_t *shadowBase;
++        uint64_t *dirtyBits;
++        uint32_t width;
++        uint32_t height;
++        int flipBuf;
++        bool forceShadow;
++        bool skipFlush;
++        uint64_t flushStart[4];
++        unsigned flushLen[4];
++        uint32_t byStart[4];
++        uint32_t byEnd[4];
++        uint32_t dirtyOut[4];
++    };
++    struct Rot270WorkerArg {
++        NativeLegacyDisplay *self;
++        unsigned id;
++    };
++    IOLock *rot270Lock=nullptr;
++    uint64_t rot270Gen=0;
++    bool rot270Stop=false;
++    bool rot270PoolInit=false;
++    bool rot270PoolReady=false;
++    volatile int32_t rot270Alive=0;
++    volatile int32_t rot270FlushRem=0;
++    volatile int32_t rot270CopyRem=0;
++    uint8_t *rot270Shadow=nullptr;
++    uint64_t rot270ShadowBytes=0;
++    uint64_t *rot270Dirty=nullptr;
++    bool rot270ShadowPrimed=false;
++    Rot270Job rot270Job={};
++    Rot270WorkerArg rot270WorkerArgs[3]={};
++    void invalidateRot270Dirty() {
++        if(rot270Dirty) {
++            memset(rot270Dirty,0xFF,kRot270DirtyBytes);
++        }
++        rot270ShadowPrimed=false;
++    }
++    void freeRot270Dirty() {
++        if(rot270Shadow) {
++            IOFreeData(rot270Shadow,static_cast<size_t>(rot270ShadowBytes));
++            rot270Shadow=nullptr;
++            rot270ShadowBytes=0;
++        }
++        if(rot270Dirty) {
++            IOFreeData(rot270Dirty,kRot270DirtyBytes);
++            rot270Dirty=nullptr;
++        }
++        rot270ShadowPrimed=false;
++    }
++    bool ensureRot270Dirty() {
++        const uint64_t need=uint64_t(kRot270DirtyWidth)*uint64_t(kRot270DirtyHeight)*4ull;
++        if(!rot270Shadow) {
++            rot270Shadow=static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(need)));
++            if(!rot270Shadow)return false;
++            rot270ShadowBytes=need;
++            rot270ShadowPrimed=false;
++        }
++        if(!rot270Dirty) {
++            rot270Dirty=static_cast<uint64_t *>(IOMallocData(kRot270DirtyBytes));
++            if(!rot270Dirty)return false;
++            memset(rot270Dirty,0xFF,kRot270DirtyBytes);
++            rot270ShadowPrimed=false;
++        }
++        return true;
++    }
++    static void rot270WorkerMain(void *param,wait_result_t) {
++        auto *arg=static_cast<Rot270WorkerArg *>(param);
++        NativeLegacyDisplay *d=arg->self;
++        const unsigned id=arg->id;
++        uint64_t lastGen=0;
++        for(;;) {
++            IOLockLock(d->rot270Lock);
++            while(!d->rot270Stop && d->rot270Gen==lastGen) {
++                IOLockSleep(d->rot270Lock,&d->rot270Gen,THREAD_UNINT);
++            }
++            if(d->rot270Stop) {
++                IOLockUnlock(d->rot270Lock);
++                break;
++            }
++            lastGen=d->rot270Gen;
++            IOLockUnlock(d->rot270Lock);
++            if(!d->rot270Job.skipFlush) {
++                const unsigned fLen=d->rot270Job.flushLen[id];
++                if(fLen) {
++                    flush_dcache64(static_cast<addr64_t>(d->rot270Job.flushStart[id]),fLen,0);
++                }
++                __atomic_fetch_sub(&d->rot270FlushRem,1,__ATOMIC_ACQ_REL);
++                while(__atomic_load_n(&d->rot270FlushRem,__ATOMIC_ACQUIRE)>0) {
++                    __asm__ volatile("yield" ::: "memory");
++                }
++            }
++            const uint32_t by0=d->rot270Job.byStart[id];
++            const uint32_t by1=d->rot270Job.byEnd[id];
++            uint32_t dirtyCnt=0;
++            if(by0<by1) {
++                if(d->rot270Job.shadowBase && d->rot270Job.dirtyBits &&
++                   d->rot270Job.flipBuf>=0 && d->rot270Job.flipBuf<3) {
++                    dirtyCnt=copyRotate270BGRABandDirty(
++                        d->rot270Job.dstBase,d->rot270Job.dstStride,
++                        d->rot270Job.srcBase,d->rot270Job.srcStride,
++                        d->rot270Job.shadowBase,d->rot270Job.dirtyBits,
++                        d->rot270Job.width,d->rot270Job.height,
++                        by0,by1,id,d->rot270Job.flipBuf,d->rot270Job.forceShadow);
++                } else {
++                    copyRotate270BGRARange(d->rot270Job.dstBase,d->rot270Job.dstStride,
++                                           d->rot270Job.srcBase,d->rot270Job.srcStride,
++                                           d->rot270Job.width,d->rot270Job.height,
++                                           by0,by1);
++                    dirtyCnt=((d->rot270Job.width+15u)>>4)*((by1-by0+15u)>>4);
++                }
++            }
++            d->rot270Job.dirtyOut[id]=dirtyCnt;
++            __atomic_fetch_sub(&d->rot270CopyRem,1,__ATOMIC_RELEASE);
++        }
++        __atomic_fetch_sub(&d->rot270Alive,1,__ATOMIC_RELEASE);
++        thread_terminate(current_thread());
++    }
++    void freeRot270Pool() {
++        if(!rot270Lock)return;
++        IOLockLock(rot270Lock);
++        rot270Stop=true;
++        ++rot270Gen;
++        IOLockWakeup(rot270Lock,&rot270Gen,false);
++        IOLockUnlock(rot270Lock);
++        while(__atomic_load_n(&rot270Alive,__ATOMIC_ACQUIRE)>0) {
++            IOSleep(1);
++        }
++        IOLockFree(rot270Lock);
++        rot270Lock=nullptr;
++        rot270PoolReady=false;
++    }
++    bool ensureRot270Pool() {
++        if(rot270PoolInit)return rot270PoolReady;
++        rot270PoolInit=true;
++        rot270Lock=IOLockAlloc();
++        if(!rot270Lock)return false;
++        rot270Stop=false;
++        rot270Gen=0;
++        bool ok=true;
++        for(unsigned i=0;i<3;++i) {
++            rot270WorkerArgs[i]={this,i+1u};
++            __atomic_fetch_add(&rot270Alive,1,__ATOMIC_RELEASE);
++            thread_t th=nullptr;
++            if(kernel_thread_start(rot270WorkerMain,&rot270WorkerArgs[i],&th)==KERN_SUCCESS) {
++                thread_precedence_policy_data_t prec={12};
++                (void)thread_policy_set(th,THREAD_PRECEDENCE_POLICY,
++                    reinterpret_cast<thread_policy_t>(&prec),THREAD_PRECEDENCE_POLICY_COUNT);
++                thread_deallocate(th);
++            } else {
++                __atomic_fetch_sub(&rot270Alive,1,__ATOMIC_RELEASE);
++                ok=false;
++                break;
++            }
++        }
++        if(!ok) {
++            freeRot270Pool();
++            return false;
++        }
++        rot270PoolReady=true;
++        return true;
++    }
++    static uint32_t copyRotate270BGRABandDirty(volatile void *dstBase,uint64_t dstStride,
++                                               const void *srcBase,uint64_t srcStride,
++                                               uint8_t *shadowBase,uint64_t *dirtyBits,
++                                               uint32_t width,uint32_t height,
++                                               uint32_t byStart,uint32_t byEnd,
++                                               unsigned workerId,int flipBuf,bool forceShadow) {
++        const auto *src=static_cast<const uint8_t *>(srcBase);
++        auto *dst=const_cast<uint8_t *>(reinterpret_cast<const volatile uint8_t *>(dstBase));
++        const uint64_t shStride=uint64_t(width)*4ull;
++        uint64_t * const d0=dirtyBits;
++        uint64_t * const d1=dirtyBits+kRot270DirtyWordsPerBuf;
++        uint64_t * const d2=dirtyBits+2u*kRot270DirtyWordsPerBuf;
++        uint64_t * const dCur=dirtyBits+uint32_t(flipBuf)*kRot270DirtyWordsPerBuf;
++        const uint32_t wordBase=workerId*kRot270DirtyWordsPerWorker;
++        uint32_t dirtyWritten=0;
++        alignas(64) uint32_t tile[16][16];
++        for(uint32_t by=byStart;by<byEnd;by+=16u) {
++            const uint32_t pxBase=height-by-16u;
++            const uint32_t localTy=(by-byStart)>>4;
++            uint8_t bandDirty[160]={};
++            if(forceShadow) {
++                for(uint32_t ty=0;ty<16u;++ty) {
++                    const auto *s64=reinterpret_cast<const uint64_t *>(src+uint64_t(by+ty)*srcStride);
++                    auto *sh64=reinterpret_cast<uint64_t *>(shadowBase+uint64_t(by+ty)*shStride);
++                    for(uint32_t tx=0;tx<160u;++tx) {
++                        const uint64_t *sp=s64+tx*8u;
++                        uint64_t *shp=sh64+tx*8u;
++                        shp[0]=sp[0];shp[1]=sp[1];shp[2]=sp[2];shp[3]=sp[3];
++                        shp[4]=sp[4];shp[5]=sp[5];shp[6]=sp[6];shp[7]=sp[7];
++                    }
++                }
++                for(uint32_t tx=0;tx<160u;++tx)bandDirty[tx]=1u;
++            } else {
++                for(uint32_t ty=0;ty<16u;++ty) {
++                    const auto *s64=reinterpret_cast<const uint64_t *>(src+uint64_t(by+ty)*srcStride);
++                    auto *sh64=reinterpret_cast<uint64_t *>(shadowBase+uint64_t(by+ty)*shStride);
++                    for(uint32_t tx=0;tx<160u;++tx) {
++                        const uint64_t *sp=s64+tx*8u;
++                        uint64_t *shp=sh64+tx*8u;
++                        const uint64_t a0=sp[0],a1=sp[1],a2=sp[2],a3=sp[3];
++                        const uint64_t a4=sp[4],a5=sp[5],a6=sp[6],a7=sp[7];
++                        const uint64_t diff=
++                            (a0^shp[0])|(a1^shp[1])|(a2^shp[2])|(a3^shp[3])|
++                            (a4^shp[4])|(a5^shp[5])|(a6^shp[6])|(a7^shp[7]);
++                        if(diff) {
++                            shp[0]=a0;shp[1]=a1;shp[2]=a2;shp[3]=a3;
++                            shp[4]=a4;shp[5]=a5;shp[6]=a6;shp[7]=a7;
++                            bandDirty[tx]=1u;
++                        }
++                    }
++                }
++            }
++            for(uint32_t tx=0;tx<160u;++tx) {
++                const uint32_t localTile=localTy*160u+tx;
++                const uint32_t wordIdx=wordBase+(localTile>>6);
++                const uint64_t bitMask=1ull<<(localTile&63u);
++                if(bandDirty[tx]) {
++                    d0[wordIdx]|=bitMask;
++                    d1[wordIdx]|=bitMask;
++                    d2[wordIdx]|=bitMask;
++                }
++                if(dCur[wordIdx]&bitMask) {
++                    dCur[wordIdx]&=~bitMask;
++                    ++dirtyWritten;
++                    const uint32_t bx=tx<<4;
++                    for(uint32_t ty=0;ty<16u;++ty) {
++                        const auto *s64=reinterpret_cast<const uint64_t *>(src+uint64_t(by+ty)*srcStride+uint64_t(bx)*4ull);
++                        const uint32_t dstCol=15u-ty;
++                        const uint64_t p0=s64[0],p1=s64[1],p2=s64[2],p3=s64[3];
++                        const uint64_t p4=s64[4],p5=s64[5],p6=s64[6],p7=s64[7];
++                        tile[0][dstCol]=uint32_t(p0);tile[1][dstCol]=uint32_t(p0>>32);
++                        tile[2][dstCol]=uint32_t(p1);tile[3][dstCol]=uint32_t(p1>>32);
++                        tile[4][dstCol]=uint32_t(p2);tile[5][dstCol]=uint32_t(p2>>32);
++                        tile[6][dstCol]=uint32_t(p3);tile[7][dstCol]=uint32_t(p3>>32);
++                        tile[8][dstCol]=uint32_t(p4);tile[9][dstCol]=uint32_t(p4>>32);
++                        tile[10][dstCol]=uint32_t(p5);tile[11][dstCol]=uint32_t(p5>>32);
++                        tile[12][dstCol]=uint32_t(p6);tile[13][dstCol]=uint32_t(p6>>32);
++                        tile[14][dstCol]=uint32_t(p7);tile[15][dstCol]=uint32_t(p7>>32);
++                    }
++                    uint8_t *dptr=dst+uint64_t(bx)*dstStride+uint64_t(pxBase)*4ull;
++                    if((reinterpret_cast<uintptr_t>(dptr)&15u)==0u && (dstStride&15u)==0u) {
++                        for(uint32_t dx=0;dx<16u;++dx) {
++                            const auto *t64=reinterpret_cast<const uint64_t *>(tile[dx]);
++                            __asm__ volatile(
++                                "stp %0, %1, [%8, #0]\n\t"
++                                "stp %2, %3, [%8, #16]\n\t"
++                                "stp %4, %5, [%8, #32]\n\t"
++                                "stp %6, %7, [%8, #48]\n\t"
++                                :: "r"(t64[0]),"r"(t64[1]),"r"(t64[2]),"r"(t64[3]),
++                                   "r"(t64[4]),"r"(t64[5]),"r"(t64[6]),"r"(t64[7]),
++                                   "r"(dptr)
++                                : "memory");
++                            dptr+=dstStride;
++                        }
++                    } else {
++                        for(uint32_t dx=0;dx<16u;++dx) {
++                            auto *d64=reinterpret_cast<volatile uint64_t *>(dptr);
++                            const auto *t64=reinterpret_cast<const uint64_t *>(tile[dx]);
++                            d64[0]=t64[0];d64[1]=t64[1];d64[2]=t64[2];d64[3]=t64[3];
++                            d64[4]=t64[4];d64[5]=t64[5];d64[6]=t64[6];d64[7]=t64[7];
++                            dptr+=dstStride;
++                        }
++                    }
++                }
++            }
++        }
++        return dirtyWritten;
++    }
++    static void copyRotate270BGRARange(volatile void *dstBase,uint64_t dstStride,
++                                       const void *srcBase,uint64_t srcStride,
++                                       uint32_t width,uint32_t height,
++                                       uint32_t byStart,uint32_t byEnd) {
++        // Logical src (width x height, e.g. 2560x1600) -> physical portrait dst (height x width, 1600x2560).
++        // Mapping: src(x, y) -> dst(px = height - 1 - y, py = x), 16x16 cache-tiled with 128-bit stp WC bursts.
++        // Disjoint y bands [byStart, byEnd) (16-row aligned) write to disjoint 64B-aligned px slices in dst.
++        const auto *src=static_cast<const uint8_t *>(srcBase);
++        auto *dst=const_cast<uint8_t *>(reinterpret_cast<const volatile uint8_t *>(dstBase));
++        alignas(64) uint32_t tile[16][16];
++        for(uint32_t by=byStart;by<byEnd;by+=16) {
++            const uint32_t th=(by+16<=byEnd)?16:(byEnd-by);
++            const uint32_t pxBase=height-by-th;
++            for(uint32_t bx=0;bx<width;bx+=16) {
++                const uint32_t tw=(bx+16<=width)?16:(width-bx);
++                if(th==16 && tw==16) {
++                    for(uint32_t ty=0;ty<16;++ty) {
++                        const uint8_t *sptr=src+uint64_t(by+ty)*srcStride+uint64_t(bx)*4;
++                        if(bx+64<width)__builtin_prefetch(sptr+256,0,0);
++                        const auto *s64=reinterpret_cast<const uint64_t *>(sptr);
++                        const uint32_t dstCol=15u-ty;
++                        const uint64_t p0=s64[0],p1=s64[1],p2=s64[2],p3=s64[3];
++                        const uint64_t p4=s64[4],p5=s64[5],p6=s64[6],p7=s64[7];
++                        tile[0][dstCol]=uint32_t(p0);tile[1][dstCol]=uint32_t(p0>>32);
++                        tile[2][dstCol]=uint32_t(p1);tile[3][dstCol]=uint32_t(p1>>32);
++                        tile[4][dstCol]=uint32_t(p2);tile[5][dstCol]=uint32_t(p2>>32);
++                        tile[6][dstCol]=uint32_t(p3);tile[7][dstCol]=uint32_t(p3>>32);
++                        tile[8][dstCol]=uint32_t(p4);tile[9][dstCol]=uint32_t(p4>>32);
++                        tile[10][dstCol]=uint32_t(p5);tile[11][dstCol]=uint32_t(p5>>32);
++                        tile[12][dstCol]=uint32_t(p6);tile[13][dstCol]=uint32_t(p6>>32);
++                        tile[14][dstCol]=uint32_t(p7);tile[15][dstCol]=uint32_t(p7>>32);
++                    }
++                    uint8_t *dptr=dst+uint64_t(bx)*dstStride+uint64_t(pxBase)*4;
++                    if((reinterpret_cast<uintptr_t>(dptr)&15u)==0u && (dstStride&15u)==0u) {
++                        for(uint32_t tx=0;tx<16;++tx) {
++                            const auto *t64=reinterpret_cast<const uint64_t *>(tile[tx]);
++                            __asm__ volatile(
++                                "stp %0, %1, [%8, #0]\n\t"
++                                "stp %2, %3, [%8, #16]\n\t"
++                                "stp %4, %5, [%8, #32]\n\t"
++                                "stp %6, %7, [%8, #48]\n\t"
++                                :: "r"(t64[0]),"r"(t64[1]),"r"(t64[2]),"r"(t64[3]),
++                                   "r"(t64[4]),"r"(t64[5]),"r"(t64[6]),"r"(t64[7]),
++                                   "r"(dptr)
++                                : "memory");
++                            dptr+=dstStride;
++                        }
++                    } else {
++                        for(uint32_t tx=0;tx<16;++tx) {
++                            auto *d64=reinterpret_cast<volatile uint64_t *>(dptr);
++                            const auto *t64=reinterpret_cast<const uint64_t *>(tile[tx]);
++                            d64[0]=t64[0];d64[1]=t64[1];d64[2]=t64[2];d64[3]=t64[3];
++                            d64[4]=t64[4];d64[5]=t64[5];d64[6]=t64[6];d64[7]=t64[7];
++                            dptr+=dstStride;
++                        }
++                    }
++                    continue;
++                }
++                for(uint32_t ty=0;ty<th;++ty) {
++                    const auto *srow=reinterpret_cast<const uint32_t *>(src+uint64_t(by+ty)*srcStride)+bx;
++                    const uint32_t dstCol=th-1-ty;
++                    for(uint32_t tx=0;tx<tw;++tx)tile[tx][dstCol]=srow[tx];
++                }
++                for(uint32_t tx=0;tx<tw;++tx) {
++                    auto *drow=reinterpret_cast<volatile uint32_t *>(dst+uint64_t(bx+tx)*dstStride)+pxBase;
++                    for(uint32_t c=0;c<th;++c)drow[c]=tile[tx][c];
++                }
++            }
++        }
++    }
++    bool flushAndCopyRotate270BGRA(volatile void *dstBase,uint64_t dstBytes,uint64_t dstStride,
++                                   const void *srcBase,uint64_t srcBytes,uint64_t srcStride,
++                                   uint32_t width,uint32_t height,int flipBuf,
++                                   uint64_t *outFlushUs,uint64_t *outRotUs,uint32_t *outDirtyTiles) {
++        if(!dstBase || !srcBase || !width || !height)return false;
++        const uint32_t physW=height,physH=width;
++        if(srcStride<uint64_t(width)*4 || dstStride<uint64_t(physW)*4)return false;
++        if(srcStride*uint64_t(height-1)+uint64_t(width)*4>srcBytes)return false;
++        if(dstStride*uint64_t(physH-1)+uint64_t(physW)*4>dstBytes)return false;
++        const uint32_t totalTiles=((width+15u)>>4)*((height+15u)>>4);
++        if(width<256u || height<64u || srcBytes>0xFFFFFFFFull || !ensureRot270Pool()) {
++            invalidateRot270Dirty();
++            const uint64_t t0=mach_absolute_time();
++            flush_dcache64(reinterpret_cast<addr64_t>(srcBase),static_cast<unsigned>(srcBytes),0);
++            const uint64_t t1=mach_absolute_time();
++            copyRotate270BGRARange(dstBase,dstStride,srcBase,srcStride,width,height,0u,height);
++            const uint64_t t2=mach_absolute_time();
++            uint64_t fNs=0,rNs=0;
++            absolutetime_to_nanoseconds(t1-t0,&fNs);
++            absolutetime_to_nanoseconds(t2-t1,&rNs);
++            if(outFlushUs)*outFlushUs=fNs/1000ull;
++            if(outRotUs)*outRotUs=rNs/1000ull;
++            if(outDirtyTiles)*outDirtyTiles=totalTiles;
++            return true;
++        }
++        const bool useDirty=(width==kRot270DirtyWidth && height==kRot270DirtyHeight &&
++                             flipBuf>=0 && flipBuf<3 && ensureRot270Dirty());
++        if(!useDirty) {
++            invalidateRot270Dirty();
++        }
++        const bool forceShadow=useDirty && !rot270ShadowPrimed;
++        const bool skipFlush=nabuFbCoherentEnabled() && (nabuStatusSwaps>90ull) && !forceShadow;
++        rot270Job.dstBase=dstBase;
++        rot270Job.dstStride=dstStride;
++        rot270Job.srcBase=srcBase;
++        rot270Job.srcStride=srcStride;
++        rot270Job.srcBytes=srcBytes;
++        rot270Job.shadowBase=useDirty?rot270Shadow:nullptr;
++        rot270Job.dirtyBits=useDirty?rot270Dirty:nullptr;
++        rot270Job.width=width;
++        rot270Job.height=height;
++        rot270Job.flipBuf=useDirty?flipBuf:-1;
++        rot270Job.forceShadow=forceShadow;
++        rot270Job.skipFlush=skipFlush;
++        if(!skipFlush) {
++            const uint64_t baseVa=reinterpret_cast<uint64_t>(srcBase);
++            const uint64_t fChunk=((srcBytes/4ull)+63ull)&~63ull;
++            uint64_t fOff=0;
++            for(unsigned i=0;i<4;++i) {
++                const uint64_t end=(i==3u)?srcBytes:((fOff+fChunk<srcBytes)?(fOff+fChunk):srcBytes);
++                rot270Job.flushStart[i]=baseVa+fOff;
++                rot270Job.flushLen[i]=static_cast<unsigned>(end-fOff);
++                fOff=end;
++            }
++        }
++        const uint32_t band=((height/4u)+15u)&~15u;
++        uint32_t yOff=0;
++        for(unsigned i=0;i<4;++i) {
++            const uint32_t yEnd=(i==3u)?height:((yOff+band<height)?(yOff+band):height);
++            rot270Job.byStart[i]=yOff;
++            rot270Job.byEnd[i]=yEnd;
++            rot270Job.dirtyOut[i]=0;
++            yOff=yEnd;
++        }
++        const uint64_t t0=mach_absolute_time();
++        uint64_t t1=t0;
++        if(skipFlush) {
++            __asm__ volatile("dsb ish" ::: "memory");
++            t1=mach_absolute_time();
++        }
++        __atomic_store_n(&rot270FlushRem,skipFlush?0:4,__ATOMIC_RELEASE);
++        __atomic_store_n(&rot270CopyRem,3,__ATOMIC_RELEASE);
++        IOLockLock(rot270Lock);
++        ++rot270Gen;
++        IOLockWakeup(rot270Lock,&rot270Gen,false);
++        IOLockUnlock(rot270Lock);
++        if(!skipFlush) {
++            if(rot270Job.flushLen[0]) {
++                flush_dcache64(static_cast<addr64_t>(rot270Job.flushStart[0]),rot270Job.flushLen[0],0);
++            }
++            __atomic_fetch_sub(&rot270FlushRem,1,__ATOMIC_ACQ_REL);
++            while(__atomic_load_n(&rot270FlushRem,__ATOMIC_ACQUIRE)>0) {
++                __asm__ volatile("yield" ::: "memory");
++            }
++            t1=mach_absolute_time();
++        }
++        uint32_t dirty0=0;
++        if(rot270Job.byStart[0]<rot270Job.byEnd[0]) {
++            if(useDirty) {
++                dirty0=copyRotate270BGRABandDirty(
++                    dstBase,dstStride,srcBase,srcStride,
++                    rot270Job.shadowBase,rot270Job.dirtyBits,
++                    width,height,rot270Job.byStart[0],rot270Job.byEnd[0],
++                    0u,flipBuf,rot270Job.forceShadow);
++            } else {
++                copyRotate270BGRARange(dstBase,dstStride,srcBase,srcStride,
++                                       width,height,rot270Job.byStart[0],rot270Job.byEnd[0]);
++                dirty0=((width+15u)>>4)*((rot270Job.byEnd[0]-rot270Job.byStart[0]+15u)>>4);
++            }
++        }
++        rot270Job.dirtyOut[0]=dirty0;
++        while(__atomic_load_n(&rot270CopyRem,__ATOMIC_ACQUIRE)>0) {
++            __asm__ volatile("yield" ::: "memory");
++        }
++        const uint64_t t2=mach_absolute_time();
++        if(useDirty) {
++            rot270ShadowPrimed=true;
++        }
++        uint64_t fNs=0,rNs=0;
++        absolutetime_to_nanoseconds(t1-t0,&fNs);
++        absolutetime_to_nanoseconds(t2-t1,&rNs);
++        if(outFlushUs)*outFlushUs=fNs/1000ull;
++        if(outRotUs)*outRotUs=rNs/1000ull;
++        if(outDirtyTiles) {
++            *outDirtyTiles=rot270Job.dirtyOut[0]+rot270Job.dirtyOut[1]+rot270Job.dirtyOut[2]+rot270Job.dirtyOut[3];
++        }
++        return true;
++    }
++    static bool copyRotate270ScaledBGRA(volatile void *dstBase,uint64_t dstBytes,uint64_t dstStride,
++                                        uint32_t width,uint32_t height,
++                                        const void *srcBase,uint64_t srcBytes,uint64_t srcStride,
++                                        const uint32_t srcRect[4],const uint32_t dstRect[4]) {
++        if(!dstBase || !srcBase || !width || !height || !srcRect[2] || !srcRect[3] || !dstRect[2] || !dstRect[3])return false;
++        const uint32_t physW=height,physH=width;
++        if(dstStride<uint64_t(physW)*4 || dstStride*uint64_t(physH-1)+uint64_t(physW)*4>dstBytes)return false;
++        if(srcStride*uint64_t(srcRect[1]+srcRect[3]-1)+uint64_t(srcRect[0]+srcRect[2])*4>srcBytes)return false;
++        if(!native_legacy_fill_pixels(dstBase,dstBytes,dstStride,physW,physH,0xff000000U))return false;
++        const auto *src=static_cast<const uint8_t *>(srcBase);
++        auto *dst=const_cast<uint8_t *>(reinterpret_cast<const volatile uint8_t *>(dstBase));
++        for(uint32_t dy=0;dy<dstRect[3];++dy) {
++            const uint32_t ly=dstRect[1]+dy;
++            if(ly>=height)continue;
++            const uint32_t sy=srcRect[1]+uint32_t((uint64_t(dy)*srcRect[3])/dstRect[3]);
++            const auto *srow=reinterpret_cast<const uint32_t *>(src+uint64_t(sy)*srcStride);
++            const uint32_t px=height-1-ly;
++            for(uint32_t dx=0;dx<dstRect[2];++dx) {
++                const uint32_t lx=dstRect[0]+dx;
++                if(lx>=width)continue;
++                const uint32_t sx=srcRect[0]+uint32_t((uint64_t(dx)*srcRect[2])/dstRect[2]);
++                auto *drow=reinterpret_cast<volatile uint32_t *>(dst+uint64_t(lx)*dstStride);
++                drow[px]=srow[sx];
++            }
++        }
++        return true;
++    }
+     bool kickOnceMultiLayer(const OriginalLegacySwapRequest *request) {
+         if(!ml || !request)return false;
+         ValidatedPlan plan={};
+@@ -2731,12 +3384,21 @@ public:
+         plan.blank=(plan.activeMask==0u);
+         if(plan.blank) {
+             if((plan.background & 0x00ffffffu)==0u) {
++                if(noBlankWanted()) {
++                    transferred=true;
++                    stat(8);note(8,-1,request);
++                    native_legacy_transfer_observed(kIOReturnSuccess,request,0);
++                    finishTransfer(request,false,mach_absolute_time());
++                    return true;
++                }
+                 PE_Video blank={};
+                 uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+-                const uint64_t blankLength=uint64_t(bw)*bh*4;
++                const bool rot270=nabuRotate270Enabled();
++                const uint32_t physW=rot270?bh:bw,physH=rot270?bw:bh;
++                const uint64_t blankLength=uint64_t(physW)*physH*4;
+                 if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+-                   blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
+-                   !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
++                   blank.v_width!=physW || blank.v_height!=physH || blank.v_depth!=32 || blank.v_rotate ||
++                   !native_legacy_surface_bounds(physW,physH,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+                     native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;
+                 }
+                 if(snapshotPin.deferFallbackKickIfActive())return true;
+@@ -2748,7 +3410,7 @@ public:
+                 hasBackendLayout=false;
+                 noteScanTaken(request,&scanBlank);
+                 if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                    bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
++                    bootMapping->getLength(),blank.v_rowBytes,physW,physH,0xff000000U)) {
+                     native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return true;
+                 }
+                 __asm__ volatile("dsb sy" ::: "memory");
+@@ -2968,13 +3630,22 @@ public:
+         OSObject *surface=nullptr;
+         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+         if(!surface) {
++            if(noBlankWanted()) {
++                transferred=true;
++                stat(8);note(8,-1,request);
++                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
++                finishTransfer(request,false,mach_absolute_time());
++                return;
++            }
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+-            uint64_t blankLength=(uint64_t)bw*bh*4;
++            const bool rot270=nabuRotate270Enabled();
++            const uint32_t physW=rot270?bh:bw,physH=rot270?bw:bh;
++            uint64_t blankLength=(uint64_t)physW*physH*4;
+             if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+-               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
+-               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
++               blank.v_width!=physW || blank.v_height!=physH || blank.v_depth!=32 || blank.v_rotate ||
++               !native_legacy_surface_bounds(physW,physH,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+             }
+             if(snapshotPin.deferFallbackKickIfActive())return;
+@@ -2982,7 +3653,7 @@ public:
+             directToBoot();
+             noteScanTaken(request,&scanBlank);
+             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
++                bootMapping->getLength(),blank.v_rowBytes,physW,physH,0xff000000U)) {
+                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
+@@ -3000,6 +3671,8 @@ public:
+         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+         PE_Video video={};
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        const bool rot270=nabuRotate270Enabled();
++        const uint32_t physW=rot270?height:width,physH=rot270?width:height;
+         uint32_t srcRect[4]={},dstRect[4]={};
+         memcpy(srcRect,reinterpret_cast<const unsigned char *>(request)+kRequestRect0,sizeof(srcRect));
+         memcpy(dstRect,reinterpret_cast<const unsigned char *>(request)+kRequestRect1,sizeof(dstRect));
+@@ -3016,8 +3689,8 @@ public:
+            !native_legacy_rect_in_bounds(dstRect,width,height) ||
+            !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
+            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+-           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
++           video.v_width!=physW || video.v_height!=physH || video.v_depth!=32 || video.v_rotate ||
++           !native_legacy_surface_bounds(physW,physH,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+         const bool nativeFull=native_legacy_is_full_rect(srcRect,width,height) &&
+@@ -3051,7 +3724,7 @@ public:
+             }
+             obsSet(6,format);obsSet(7,planes);
+         }
+-        if(nativeFull && directOn && !half && !gpuBypass && !latchRequest) {
++        if(!rot270 && nativeFull && directOn && !half && !gpuBypass && !latchRequest) {
+             const int slot=directSlot(surface,memory);
+             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
+             if(slot>=0) {
+@@ -3092,7 +3765,7 @@ public:
+         directToBoot();
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+-        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!rot270 && nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+@@ -3107,25 +3780,121 @@ public:
+             }
+             return;
+         }
++        if(rot270 && nativeFull && !half && nabuGpuRot270Enabled() && bootMapping &&
++           &nabu_dpu5_flip_acquire && &nabu_dpu5_flip_commit &&
++           (&native_adreno_rotate_blit_async || &native_adreno_rotate_blit)) {
++            volatile void *flipVa=nullptr;uint64_t flipBytes=0;
++            const int flipBuf=nabu_dpu5_flip_acquire(&flipVa,&flipBytes);
++            if(flipBuf>=0 && flipBytes>=bootMapping->getLength()) {
++                if(nabuGpuRotAsyncEnabled() && &native_adreno_rotate_blit_async) {
++                    if(!native_legacy_prepare_scanout()) {
++                        native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
++                    }
++                    uint64_t blitStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(blitStart));
++                    this->retain();
++                    const IOReturn subRc=native_adreno_rotate_blit_async(
++                        memory,static_cast<uint32_t>(sourceStride),width,height,
++                        flipBuf,static_cast<uint32_t>(video.v_rowBytes),
++                        &NativeLegacyDisplay::onNabuGpuBlitDone,this);
++                    if(subRc==kIOReturnSuccess) {
++                        shadowValid=false;
++                        invalidateRot270Dirty();
++                        gpuRequest=request;gpuTraceRequest=traceId(request);gpuLength=length;transferred=true;
++                        nabuGpuBlitStartCnt=blitStart;
++                        // Default 0: retire in finishNabuGpuBlit AFTER CP_BLIT completes so WindowServer
++                        // cannot reuse srcMem or burst >2 frames inside a single 8.33 ms VBlank.
++                        unsigned early=0;PE_parse_boot_argn("gpu-rot-early-retire",&early,sizeof(early));
++                        if(early==1 && retireSwap(request,true,0)) {
++                            gpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
++                        }
++                        return;
++                    }
++                    this->release();
++                    ++nabuGpuBlitFail;
++                    nabuGpuBlitLastErr=static_cast<uint32_t>(subRc);
++                } else if(&native_adreno_rotate_blit) {
++                    uint64_t blitStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(blitStart));
++                    uint64_t blitUs=0;
++                    const IOReturn blitRc=native_adreno_rotate_blit(
++                        memory,static_cast<uint32_t>(sourceStride),width,height,
++                        flipBuf,static_cast<uint32_t>(video.v_rowBytes),&blitUs);
++                    if(blitRc==kIOReturnSuccess) {
++                        if(!native_legacy_prepare_scanout()) {
++                            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
++                        }
++                        shadowValid=false;
++                        invalidateRot270Dirty();
++                        nabu_dpu5_flip_commit(flipBuf);
++                        ++nabuGpuBlitOk;
++                        nabuGpuBlitTotalUs+=blitUs;
++                        const uint64_t sw=++nabuStatusSwaps;
++                        if(sw==1ull || sw==10ull || sw==65ull || sw==120ull || (sw%300ull)==0ull)publishNabuDpuStatus();
++                        {uint64_t blitEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(blitEnd));native_legacy_copy_timing_observed(blitEnd-blitStart,length);}
++                        transferred=true;countFormat(8);obsPath(4);
++                        native_legacy_transfer_observed(kIOReturnSuccess,request,length);
++                        finishTransfer(request,false,mach_absolute_time());
++                        return;
++                    }
++                    ++nabuGpuBlitFail;
++                    nabuGpuBlitLastErr=static_cast<uint32_t>(blitRc);
++                }
++            }
++        }
+         // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
+         // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
++        const uint64_t mapT0=mach_absolute_time();
+         IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++        const uint64_t mapT1=mach_absolute_time();
+         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
+         }
+-        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
++        if(rot270 && &native_adreno_wait_surface_producer) {
++            ++nabuGpuWaitCalls;
++            const uint64_t t0=mach_absolute_time();
++            const IOReturn gpuRc=native_adreno_wait_surface_producer(12000u,nullptr);
++            uint64_t dtNs=0;
++            absolutetime_to_nanoseconds(mach_absolute_time()-t0,&dtNs);
++            const uint64_t dtUs=dtNs/1000ull;
++            nabuGpuWaitLastUs=dtUs;
++            nabuGpuWaitTotalUs+=dtUs;
++            if(gpuRc!=kIOReturnSuccess)++nabuGpuWaitTimeouts;
++        }
++        if(!(nativeFull && !half && rot270)) {
++            flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
++        }
+         if(!nativeFull) {
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+-            const int blitted=native_legacy_blit_scaled(
+-                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),video.v_rowBytes,width,height,
+-                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
+-                srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);
++            volatile void *dstPtr=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
++            uint64_t dstLen=bootMapping->getLength();
++            int flipBuf=-1;
++            if(rot270 && !half && &nabu_dpu5_flip_acquire) {
++                volatile void *flipVa=nullptr;uint64_t flipBytes=0;
++                const int b=nabu_dpu5_flip_acquire(&flipVa,&flipBytes);
++                if(b>=0 && flipVa && flipBytes>=dstLen){dstPtr=flipVa;dstLen=flipBytes;flipBuf=b;}
++            }
++            if(rot270)invalidateRot270Dirty();
++            const int blitted=rot270
++                ? (half ? 0 : (copyRotate270ScaledBGRA(
++                    dstPtr,dstLen,video.v_rowBytes,width,height,
++                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
++                    srcRect,dstRect) ? 1 : 0))
++                : native_legacy_blit_scaled(
++                    dstPtr,dstLen,video.v_rowBytes,width,height,
++                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
++                    srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);
+             if(!blitted) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+-            __asm__ volatile("dsb sy" ::: "memory");
++            if(flipBuf>=0 && &nabu_dpu5_flip_commit) {
++                nabu_dpu5_flip_commit(flipBuf);
++            } else {
++                __asm__ volatile("dsb sy" ::: "memory");
++            }
++            if(rot270) {
++                const uint64_t sw=++nabuStatusSwaps;
++                if(sw==1ull || sw==10ull || sw==65ull || (sw%300ull)==0ull)publishNabuDpuStatus();
++            }
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);obsPath(half?5:4);
+             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+@@ -3147,6 +3916,63 @@ public:
+             finishTransfer(request,false,mach_absolute_time());
+             return;
+         }
++        if(rot270) {
++            if(!native_legacy_prepare_scanout()) {
++                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
++            }
++            uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
++            shadowValid=false;
++            volatile void *dstPtr=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
++            uint64_t dstLen=bootMapping->getLength();
++            int flipBuf=-1;
++            if(&nabu_dpu5_flip_acquire) {
++                volatile void *flipVa=nullptr;uint64_t flipBytes=0;
++                const int b=nabu_dpu5_flip_acquire(&flipVa,&flipBytes);
++                if(b>=0 && flipVa && flipBytes>=dstLen){dstPtr=flipVa;dstLen=flipBytes;flipBuf=b;}
++            }
++            const uint64_t copyT0=mach_absolute_time();
++            uint64_t flushDtUs=0,rotDtUs=0;
++            uint32_t dirtyTiles=0;
++            if(!flushAndCopyRotate270BGRA(dstPtr,dstLen,video.v_rowBytes,
++                reinterpret_cast<const void *>(source->getVirtualAddress()),
++                source->getLength(),sourceStride,width,height,flipBuf,
++                &flushDtUs,&rotDtUs,&dirtyTiles)) {
++                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++            }
++            {
++                uint64_t copyDtNs=0;
++                absolutetime_to_nanoseconds(mach_absolute_time()-copyT0,&copyDtNs);
++                const uint64_t copyDtUs=copyDtNs/1000ull;
++                ++nabuCopyCalls;
++                nabuCopyLastUs=copyDtUs;
++                nabuCopyTotalUs+=copyDtUs;
++                nabuFlushTotalUs+=flushDtUs;
++                nabuRotTotalUs+=rotDtUs;
++                nabuDirtyTilesLast=dirtyTiles;
++            }
++            if(flipBuf>=0 && &nabu_dpu5_flip_commit) {
++                nabu_dpu5_flip_commit(flipBuf);
++            } else {
++                __asm__ volatile("dsb sy" ::: "memory");
++            }
++            {
++                const uint64_t unmapT0=mach_absolute_time();
++                OSSafeReleaseNULL(source);
++                const uint64_t unmapT1=mach_absolute_time();
++                uint64_t mapNs=0;
++                absolutetime_to_nanoseconds((mapT1-mapT0)+(unmapT1-unmapT0),&mapNs);
++                nabuMapTotalUs+=mapNs/1000ull;
++            }
++            if(rot270) {
++                const uint64_t sw=++nabuStatusSwaps;
++                if(sw==1ull || sw==10ull || sw==65ull || sw==120ull || (sw%300ull)==0ull)publishNabuDpuStatus();
++            }
++            {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
++            transferred=true;countFormat(8);obsPath(4);
++            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
++            finishTransfer(request,false,mach_absolute_time());
++            return;
++        }
+         if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+             source->getLength(),sourceStride,width,height)) {
+@@ -3182,11 +4008,54 @@ public:
+             stored=length;
+         }
+         __asm__ volatile("dsb sy" ::: "memory");
++        {
++            static uint32_t cpLog;
++            const uint32_t n=__atomic_fetch_add(&cpLog,1u,__ATOMIC_RELAXED);
++            if(n<12) {
++                uint32_t px0=0;
++                memcpy(&px0,reinterpret_cast<const void *>(source->getVirtualAddress()),sizeof(px0));
++                IOLog("nabu-fb: cpuPresent #%u status=0x0 bytes=%llu px0=0x%08x handoff=%u\n",
++                      n+1,(unsigned long long)stored,px0,
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++                      (unsigned)consoleReleased
++#else
++                      0u
++#endif
++                      );
++            }
++        }
+         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
+         OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
+         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+         finishTransfer(request,false,mach_absolute_time());
+     }
++    void finishNabuGpuBlit(IOReturn status,int flipBuf,uint64_t blitUs) {
++        const OriginalLegacySwapRequest *request=gpuRequest;
++        if(!request)return;
++        gpuRequest=nullptr;
++        if(status==kIOReturnSuccess) {
++            if(flipBuf>=0 && &nabu_dpu5_flip_commit) {
++                nabu_dpu5_flip_commit(flipBuf);
++            }
++            ++nabuGpuBlitOk;
++            nabuGpuBlitTotalUs+=blitUs;
++            const uint64_t sw=++nabuStatusSwaps;
++            if(sw==1ull || sw==10ull || sw==65ull || sw==120ull || (sw%300ull)==0ull)publishNabuDpuStatus();
++            {uint64_t blitEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(blitEnd));native_legacy_copy_timing_observed(blitEnd-nabuGpuBlitStartCnt,gpuLength);}
++            countFormat(8);obsPath(4);
++        } else {
++            ++nabuGpuBlitFail;
++            nabuGpuBlitLastErr=static_cast<uint32_t>(status);
++        }
++        if(gpuRetired) {
++            gpuRetired=false;
++            if(status==kIOReturnSuccess)native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
++            else native_legacy_early_failures=native_legacy_early_failures+1;
++            transferred=false;kickSwapQueue();return;
++        }
++        native_legacy_transfer_observed(status==kIOReturnSuccess?kIOReturnSuccess:status,request,status==kIOReturnSuccess?gpuLength:0);
++        finishTransfer(request,true,mach_absolute_time());
++    }
+     // The GPU client reported its copy (status 0) or lost it. Success retires the swap like a finished copy; anything else uses the CPU copy.
+     void finishGpuSwap(int status) {
+         const OriginalLegacySwapRequest *request=gpuRequest;
+@@ -3458,6 +4327,7 @@ public:
+     void handOffConsole() {
+         if(consoleReleased)return;
+         consoleReleased=true;
++        IOLog("nabu-fb: handOffConsole disabling boot screen\n");
+         vc_progress_set(FALSE,0);
+         PE_initialize_console(nullptr,kPEDisableScreen);
+     }
+@@ -3622,13 +4492,26 @@ public:
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+             handOffConsole();
+ #endif
+-            if(reason==5 && (plan.background & 0x00ffffffu)==0u){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
++            if(reason==5 && (plan.background & 0x00ffffffu)==0u){if(!noBlankWanted()){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}}
+             else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+             mlStoreValidatedPlan(request,plan);stat(0);note(1,-1,request);
+             const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
+         } else {
+             removeValidated(request);
+         }
++        {
++            static uint32_t mlValLog;
++            const uint32_t n=__atomic_fetch_add(&mlValLog,1u,__ATOMIC_RELAXED);
++            if(n<12) {
++                const uint32_t fmt=firstSurface?native_legacy_surface_format(firstSurface):0u;
++                const uint64_t sw=firstSurface?native_legacy_surface_width(firstSurface):0ull;
++                const uint64_t sh=firstSurface?native_legacy_surface_height(firstSurface):0ull;
++                const uint64_t st=firstSurface?nativeSurfaceStride(firstSurface):0ull;
++                IOLog("nabu-fb: val-ml #%u acc=%u rsn=%u mask=0x%x fmt=0x%08x %llux%llu stride=%llu\n",
++                      n+1,(unsigned)accepted,reason,plan.activeMask,fmt,
++                      (unsigned long long)sw,(unsigned long long)sh,(unsigned long long)st);
++            }
++        }
+         native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
+         return accepted;
+     }
+@@ -3693,10 +4576,23 @@ public:
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+             handOffConsole();
+ #endif
+-            if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
++            if(reason==5){if(!noBlankWanted()){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}}
+             else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+         else removeValidated(request);
++        {
++            static uint32_t sValLog;
++            const uint32_t n=__atomic_fetch_add(&sValLog,1u,__ATOMIC_RELAXED);
++            if(n<12) {
++                const uint32_t fmt=surface?native_legacy_surface_format(surface):0u;
++                const uint64_t sw=surface?native_legacy_surface_width(surface):0ull;
++                const uint64_t sh=surface?native_legacy_surface_height(surface):0ull;
++                const uint64_t st=surface?native_legacy_surface_stride(surface):0ull;
++                IOLog("nabu-fb: val-1l #%u acc=%u rsn=%u fmt=0x%08x %llux%llu stride=%llu\n",
++                      n+1,(unsigned)accepted,reason,fmt,
++                      (unsigned long long)sw,(unsigned long long)sh,(unsigned long long)st);
++            }
++        }
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }
+     // The original slot-188 caller passes a uint32_t output and consumes an
+@@ -3747,14 +4643,20 @@ public:
+            !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
+            video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
+            video.v_rowBytes>UINT64_MAX/video.v_height)return false;
+-        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);
++        // Map the UEFI GOP framebuffer Write-Combining (Normal-NC) instead of Device-nGnRnE
++        // (kIOMapInhibitCache): coalesces sequential 64-bit pixel stores into full DRAM bursts
++        // (~3-6 ms/frame vs ~81.5 ms/frame on SM8150), with dsb sy barriers after each copy.
++        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);
+         if(!mapping)return false;
+         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
+                    mapping->getLength()==video.v_rowBytes*video.v_height;
+         if(valid) {
+-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
++            const bool rot270=nabuRotate270Enabled();
++            const uint32_t logW=rot270?(uint32_t)video.v_height:(uint32_t)video.v_width;
++            const uint32_t logH=rot270?(uint32_t)video.v_width:(uint32_t)video.v_height;
++            installBootDimensions(logW,logH);
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-            valid=width==video.v_width && height==video.v_height;
++            valid=width==logW && height==logH;
+             if(valid) {
+                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
+                 valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+@@ -3804,7 +4706,12 @@ public:
+         word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
+         word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
+         OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+-        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
++        // Use IOAV colorimetry 1 (standard 8-bit sRGB) rather than 16 (NativeRGB):
++        // macOS 27.3 QuartzCore maps Colorimetry=16 to RGBCalibrated_8bit, setting
++        // supportsExtendedColors=1 and allocating 2-plane 10-bit 'b3a8' (MTLPixelFormatRGB10A8_2P_XR10 = 550),
++        // which NativeAdrenoMetal does not map and causes WindowServer to SIGABRT in
++        // WSCompositeDestinationCreateWithMetalTexture. Colorimetry=1 selects RGB_8bit -> 32-bit 'BGRA' (80).
++        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,1,false,nullptr,nullptr,nullptr,nullptr);
+         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
+         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
+         OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
+@@ -3824,7 +4731,7 @@ public:
+             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
+                !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
+             if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) || !attributes->setObject("ProductAttributes",product) ||
+-               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||
++               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanTrue) ||
+                !attributes->setObject("DefaultWhitePoint",white) || !attributes->setObject("SupportsStandby",kOSBooleanTrue) ||
+                !putNumber(attributes,"ContinuousFrequencySupport",3) ||
+                !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
+@@ -3938,7 +4845,11 @@ public:
+     static void attachDisplayObject(void *context,wait_result_t) {
+         NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
+         const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+-        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
++        OSObject *object=nullptr;
++        if(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError) {
++            object=OSMetaClass::allocClassWithName("IODisplay");
++            if(!object)object=OSMetaClass::allocClassWithName("AppleDisplay");
++        }
+         IOService *display=OSDynamicCast(IOService,object);
+         OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
+         bool attached=false;
+@@ -3962,7 +4873,13 @@ public:
+     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
+     uint32_t colorRemapMode=0;
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
++        const IOReturn rc=(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)?kIOReturnBadArgument:kIOReturnSuccess;
++        {
++            static uint32_t dmLog;
++            const uint32_t n=__atomic_fetch_add(&dmLog,1u,__ATOMIC_RELAXED);
++            if(n<12)IOLog("nabu-fb: setDigitalOutMode #%u color=%u timing=%u rc=0x%x\n",n+1,colorID,timingID,(unsigned)rc);
++        }
++        if(rc!=kIOReturnSuccess)return rc;
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+         return kIOReturnSuccess;

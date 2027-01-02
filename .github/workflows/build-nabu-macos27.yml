@@ -160,6 +160,7 @@ jobs:
           for rel_name, required in (
               ('patches/mesa-turnip-a640-trace-guard.patch', False),
               ('patches/mesa-turnip-a640-storage-8-16.patch', True),
+              ('patches/mesa-turnip-oom-reclaim.patch', True),
           ):
               nabu_patch = device / rel_name
               if not nabu_patch.is_file():
@@ -193,6 +194,16 @@ jobs:
           subprocess.run(['git', '-C', str(dest), 'fetch', '--depth', '1', 'origin', tr['commit']], check=True)
           subprocess.run(['git', '-C', str(dest), 'checkout', '--detach', tr['commit']], check=True)
           PY
+
+      - name: Apply nabu AdrenoMetal OOM reclaim patch
+        working-directory: ${{ env.UNIXNU_DIR }}/drivers/AdrenoMetal
+        run: |
+          set -euo pipefail
+          patch="$DEVICE_DIR/patches/adrenometal-nabu-oom-reclaim.patch"
+          test -f "$patch" || { echo "::error::Missing $patch"; exit 1; }
+          git apply --check "$patch"
+          git apply "$patch"
+          git diff --stat
 
       - name: Build Turnip, Rust bridge, and 4K-signed NativeAdrenoMetal.bundle
         working-directory: ${{ env.UNIXNU_DIR }}

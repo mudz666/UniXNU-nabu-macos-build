@@ -32,7 +32,6 @@ extern "C" void nabu_backlight_probe(void);
 extern "C" void nabu_battery_probe(void);
 extern "C" void nabu_buttons_probe(void);
 extern "C" void nabu_dpu5_probe(void);
-extern "C" void nabu_dpu5_backend_init(void);
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" void native_keystore_probe(void);
@@ -639,7 +638,6 @@ void native_legacy_display_late_probe(void) {
     nabu_battery_probe();
     nabu_buttons_probe();
     nabu_dpu5_probe();
-    nabu_dpu5_backend_init();
 #endif
     native_keystore_probe();
     if (IOService *res = IOService::getResourceService()) {

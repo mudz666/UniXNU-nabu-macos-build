@@ -11,7 +11,14 @@
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
+
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
+                                      void *context, uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+extern "C" volatile uint64_t nabu_gpu_hw_irq_count = 0;
+extern "C" volatile uint32_t nabu_gpu_hw_irq_mode = 0;
 
 #if (defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX) || defined(NABU_MACOS27_EMBEDDED_FW)
 extern "C" {
@@ -30,9 +37,20 @@ extern "C" uint64_t nabu_log_committed_end;
 #endif
 
 namespace {
-struct PollSource {uint32_t number;void (*callback)(void *);void *context;bool enabled;};
+struct PollSource {uint32_t number;void (*callback)(void *);void *context;volatile bool enabled;bool hwAttached;};
 PollSource sources[4]{};
 unsigned sourceCount=0;
+
+static void nabuGpuSpiHandler(void *ctx)
+{
+    PollSource *s=static_cast<PollSource *>(ctx);
+    if(!s || !__atomic_load_n(&s->enabled,__ATOMIC_ACQUIRE) || !s->callback) {
+        if(s && &armcpu_spi_mask)armcpu_spi_mask(s->number,true);
+        return;
+    }
+    __atomic_fetch_add(&nabu_gpu_hw_irq_count,1ull,__ATOMIC_RELAXED);
+    s->callback(s->context);
+}
 
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX) && !defined(NABU_MACOS27_EMBEDDED_FW)
 IORegistryEntry *firmwareNode=nullptr;
@@ -179,8 +197,10 @@ extern "C" int native_adreno_a6xx_resources(NativeAdrenoA6xxResources *out)
     }
     initialized=true;
     *out=r;
-    IOLog("NabuGPU: source=%s profile=nabu_macos_4k_defconfig mode=macos27-metal firmware=embedded irq=poll\n",
-        NABU_GPU_SOURCE_ID);
+    unsigned gpuIrqArg=1;
+    PE_parse_boot_argn("nabu-gpu-irq",&gpuIrqArg,sizeof(gpuIrqArg));
+    IOLog("NabuGPU: source=%s profile=nabu_macos_4k_defconfig mode=macos27-metal firmware=embedded irq=%s\n",
+        NABU_GPU_SOURCE_ID,(gpuIrqArg && &armcpu_spi_attach && &armcpu_spi_mask)?"gic-spi300":"poll");
     return 0;
 }
 #else
@@ -248,24 +268,56 @@ extern "C" IOReturn native_adreno_smmu_register_irq(uint32_t number,void (*callb
     if(!callback || !context || sourceCount>=4 ||
         (number!=332 && number!=706 && (number<713 || number>720)))return kIOReturnBadArgument;
     for(unsigned i=0;i<sourceCount;++i)if(sources[i].number==number)return kIOReturnBusy;
-    sources[sourceCount++]={number,callback,context,false};
+    const unsigned idx=sourceCount++;
+    sources[idx]={number,callback,context,false,false};
+    if(number==332) {
+        unsigned gpuIrqArg=1;
+        PE_parse_boot_argn("nabu-gpu-irq",&gpuIrqArg,sizeof(gpuIrqArg));
+        if(gpuIrqArg && &armcpu_spi_attach && &armcpu_spi_mask) {
+            uint32_t rb=0;
+            uint64_t router=0;
+            const IOReturn rc=armcpu_spi_attach(number,false,nabuGpuSpiHandler,&sources[idx],&rb,&router);
+            if(rc==kIOReturnSuccess) {
+                armcpu_spi_mask(number,true);
+                sources[idx].hwAttached=true;
+                __atomic_store_n(&nabu_gpu_hw_irq_mode,1u,__ATOMIC_RELEASE);
+                IOLog("NabuGPU: HW IRQ attached INTID=%u (SPI 300) spiRb=0x%x router=0x%llx\n",
+                    number,rb,(unsigned long long)router);
+            } else {
+                IOLog("NabuGPU: armcpu_spi_attach(INTID %u) failed rc=0x%x, using poll fallback\n",
+                    number,uint32_t(rc));
+            }
+        }
+    }
     return kIOReturnSuccess;
 }
 extern "C" IOReturn native_adreno_smmu_enable_irq(uint32_t number)
 {
-    for(auto &s:sources)if(s.number==number && s.callback) {s.enabled=true;return kIOReturnSuccess;}
+    for(auto &s:sources)if(s.number==number && s.callback) {
+        __atomic_store_n(&s.enabled,true,__ATOMIC_RELEASE);
+        if(s.hwAttached && &armcpu_spi_mask)armcpu_spi_mask(s.number,false);
+        return kIOReturnSuccess;
+    }
     return kIOReturnNotFound;
 }
 extern "C" IOReturn native_adreno_smmu_disable_irq(uint32_t number)
 {
-    for(auto &s:sources)if(s.number==number && s.callback) {s.enabled=false;return kIOReturnSuccess;}
+    for(auto &s:sources)if(s.number==number && s.callback) {
+        __atomic_store_n(&s.enabled,false,__ATOMIC_RELEASE);
+        if(s.hwAttached && &armcpu_spi_mask)armcpu_spi_mask(s.number,true);
+        return kIOReturnSuccess;
+    }
     return kIOReturnNotFound;
 }
 extern "C" void native_adreno_poll_irqs(void)
 {
     /* Only the hardware worker calls this; ECATS temporarily disables its bank's
-     * source on that same worker. No concurrent callback races a translation. */
-    for(auto &s:sources)if(s.enabled && s.callback)s.callback(s.context);
+     * source on that same worker. Skip HW-attached sources so GIC ISR never races. */
+    for(auto &s:sources) {
+        if(!s.hwAttached && __atomic_load_n(&s.enabled,__ATOMIC_ACQUIRE) && s.callback) {
+            s.callback(s.context);
+        }
+    }
 }
 extern "C" int native_adreno_checkpoint(const char *phase)
 {

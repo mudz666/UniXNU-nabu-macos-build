@@ -325,6 +325,7 @@ def main():
         f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
     )
     protection_define = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
+    cancel_define = '#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1\n' if 'clear_up_swap_queue_gated' in abi['methods'] else '#define NATIVE_LEGACY_CANCEL_SWAPS 1\n'
     header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Generated from {ABI_PATH.name} for nabu macOS 27.3 ({BUILD}, arm64e, {PAGE_SIZE}B pages).
 #pragma once
@@ -337,8 +338,7 @@ static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
-{protection_define}{macos_constants}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{cancel_define}{protection_define}{macos_constants}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -405,18 +405,25 @@ public:
     header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
     (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
-    # Compile NativeLegacyDisplay and verify its PAC vtable
-    legacy = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
-    original = legacy.read_text()
-    patched = patch_nabu_dpu5(original)
-    if original != patched:
-        legacy.write_text(patched)
-    print('nabu: DPU5 backend-only flip/latch, no SM8550 CTL access', flush=True)
+    # Compile NativeLegacyDisplay with nabu-legacy-display-macos27.patch applied
+    # (SM8150 DPU5 3-buffer scanout, 120Hz HW VBlank, DMA2 HW cursor, A2D 270deg rotation).
+    legacy_dir = ROOT / 'drivers/GopFramebuffer'
+    legacy = legacy_dir / 'NativeLegacyDisplay.cpp'
+    display_patch = DEVICE / 'patches/display/nabu-legacy-display-macos27.patch'
+    require(display_patch.is_file(), f'Missing {display_patch}')
+    applied_display_patch = False
+    if subprocess.run(['git', '-C', str(legacy_dir), 'apply', '--reverse', '--check', str(display_patch)],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        run(['git', '-C', str(legacy_dir), 'apply', '--check', str(display_patch)])
+        run(['git', '-C', str(legacy_dir), 'apply', str(display_patch)])
+        applied_display_patch = True
+    patched = legacy.read_text(encoding='utf-8')
+    print('nabu: applied nabu-legacy-display-macos27.patch for DPU5 3-buf/VBlank/cursor/rotation', flush=True)
     try:
         print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
     finally:
-        if original != patched and legacy.read_text() == patched:
-            legacy.write_text(original)
+        if applied_display_patch:
+            subprocess.run(['git', '-C', str(legacy_dir), 'apply', '--reverse', str(display_patch)], check=False)
     obj = OUT / 'NativeLegacyDisplay.o'
     raw = obj.read_bytes()
     symbols = object_symbols(raw)
@@ -497,8 +504,8 @@ public:
     probe_src = DEVICE / 'package/NabuLegacyDisplayProbe27.cpp'
     compile_cpp(probe_src, OUT / 'NabuLegacyDisplayProbe27.o')
 
-    dpu5_src = DEVICE / 'package/NabuDpu5Backend.cpp'
-    compile_cpp(dpu5_src, OUT / 'NabuDpu5Backend.o', ('-I', str(ROOT / 'drivers/GopFramebuffer')))
+    dpu_vblank_src = DEVICE / 'package/NabuDpuVblank.cpp'
+    compile_cpp(dpu_vblank_src, OUT / 'NabuDpuVblank.o', ('-mgeneral-regs-only',))
 
     cpufreq_src = DEVICE / 'package/NabuCpuFreq.cpp'
     compile_cpp(cpufreq_src, OUT / 'NabuCpuFreq.o')
@@ -588,9 +595,6 @@ extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 extern "C" void sheng_display_standby_notify(bool) {}
 extern "C" void sheng_display_standby_wait_awake(void) {}
-extern "C" void sheng_dpu_vblank_arm(bool) {}
-extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
-extern "C" int sheng_dpu_vblank_register(void (*)(void *), void *) {return -1;}
 extern "C" void sheng_gpu_note_display_wait(void) {}
 ''' + ('''extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}
@@ -735,7 +739,7 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
     archive.unlink(missing_ok=True)
     objects = [
         late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-        OUT / 'NabuLegacyDisplayProbe27.o', OUT / 'NabuDpu5Backend.o', OUT / 'NabuCpuFreq.o', OUT / 'LegacyDisplaySupport27.o',
+        OUT / 'NabuLegacyDisplayProbe27.o', OUT / 'NabuDpuVblank.o', OUT / 'NabuCpuFreq.o', OUT / 'LegacyDisplaySupport27.o',
         gop_late, OUT / 'NabuKeyStoreProbe27.o', keyevents_late,
         aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'NabuSoftwareAesProbe27.o',
         touch_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
@@ -750,7 +754,7 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
         ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
         ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
         ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
-        probe_src, dpu5_src, DEVICE / 'package/NabuGopFence.h', cpufreq_src, ks_probe_src, DEVICE / 'package/AksDiagExport.h',
+        probe_src, dpu_vblank_src, display_patch, DEVICE / 'package/NabuGopFence.h', cpufreq_src, ks_probe_src, DEVICE / 'package/AksDiagExport.h',
         aes_probe_src, touch_src,
         ABI_PATH, AES_ABI_PATH, HID_ABI_PATH,
     ]

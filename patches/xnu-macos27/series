@@ -8,3 +8,6 @@ nabu-darwin26-userspace-4k.patch
 nabu-arm64e-iokit-vtable-cmp.patch
 nabu-quiet-unnest.patch
 nabu-builtin-bootargs.patch
+nabu-sw-pac-decoupled-text.patch
+nabu-outside-memory-hi-lo.patch
+nabu-user-16k-align.patch

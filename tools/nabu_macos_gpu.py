@@ -24,8 +24,12 @@ def configure(src, mode, diagnostics):
         for key in ('nabu-gpu', 'native-adreno-metal', 'gpu-addon', 'gpu-owned-coherent'):
             body = replace_once(body, f'"{key}=1"', f'"{key}=0"')
         body = replace_once(body, 'gpu_addon = true', 'gpu_addon = false')
-    if mode != 'handoff':
+    if mode != 'handoff' and '"fb-gpu=1"' in body:
         body = replace_once(body, '"fb-gpu=1"', '"fb-gpu=0"')
+    if mode == 'cpu' and '"dpu-vblank=1"' in body:
+        body = replace_once(body, '"dpu-vblank=1"', '"dpu-vblank=0"')
+    if mode == 'cpu' and '"nabu-hw-cursor=1"' in body:
+        body = replace_once(body, '"nabu-hw-cursor=1"', '"nabu-hw-cursor=0"')
     if diagnostics:
         body = replace_once(body, '"nabu-ramoops=0"', '"nabu-ramoops=1"')
         body = replace_once(body, '"nabu-usb=1", "nabu-usb-vbus=2"',

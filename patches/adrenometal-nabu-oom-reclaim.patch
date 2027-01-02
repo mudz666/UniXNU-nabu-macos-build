@@ -1,0 +1,262 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b0e4293..54ab49a 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1345,16 +1345,23 @@ static std::mutex gSurfaceImportLock;
+ // completion and on memory pressure (native_bridge_metal_trim_surface_imports).
+ #include <map>
+ #include <tuple>
+-struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};
++struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;uint64_t bytes;uint64_t lastUse;};
+ // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
+ static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
++static uint64_t gHeldImportBytes=0;
++static uint64_t gHeldImportUseSeq=0;
++static constexpr size_t kHeldImportMaxCount=96;
++static constexpr uint64_t kHeldImportMaxBytes=128ull<<20;
+ static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
+ // Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains, or every
+ // one when `all`.
+ static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
+-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
+-  else ++it;
++  if(all || CFGetRetainCount(it->second.surface)<=1) {
++   gone.push_back(it->second.buffer);
++   gHeldImportBytes=gHeldImportBytes>it->second.bytes?gHeldImportBytes-it->second.bytes:0;
++   it=gHeldImports.erase(it);
++  } else ++it;
+  }
+ }
+ static void trimHeldImports(bool all) {
+@@ -1391,9 +1398,11 @@ extern "C" bool native_bridge_metal_purge_counts(uint64_t out[16]) {return gDevi
+ // What a memory pressure event gives back: the surface imports held between frames, what the caller declared discardable (first,
+ // so the blocks it empties go with the rest), then the runtime's parked objects and its spare and kept empty blocks (bridge patches
+ // 0021 and 0034), as Metal's resource cache gives memory back. The bytes discarded.
+-static uint64_t trimTurnipBoCache(uint64_t maxAgeS) {
+- const char *idleEnv=getenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
+- if(!idleEnv || idleEnv[0]!='1' || idleEnv[1]!=0) return 0;
++static uint64_t trimTurnipBoCache(uint64_t maxAgeS,bool force=false) {
++ if(!force) {
++  const char *idleEnv=getenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
++  if(!idleEnv || idleEnv[0]!='1' || idleEnv[1]!=0) return 0;
++ }
+  static dispatch_once_t once;
+  static uint64_t (*cacheTrim)(uint64_t);
+  dispatch_once(&once,^{
+@@ -1404,16 +1413,29 @@ static uint64_t trimTurnipBoCache(uint64_t maxAgeS) {
+  });
+  return cacheTrim ? cacheTrim(maxAgeS) : 0;
+ }
++static bool isOomLastError() {
++ const char *err=nmb_last_error();
++ return err && (strstr(err,"OUT_OF_DEVICE_MEMORY") || strstr(err,"OUT_OF_HOST_MEMORY"));
++}
++static void reclaimDeviceMemoryForRetry(bool skipHeldImports=false) {
++ if(!skipHeldImports)trimHeldImports(true);
++ (void)native_bridge_metal_purge(0,0);
++ if(gDevice) {
++  const size_t released=nmb_device_release_kept_memory(gDevice);
++  gPressureEvents[2]+=released;
++ }
++ (void)trimTurnipBoCache(0,true);
++}
+ extern "C" uint64_t native_bridge_metal_relieve_memory(void) {
+  trimHeldImports(true);
+  const uint64_t discarded=native_bridge_metal_purge(0,0);
+  const size_t released=gDevice ? nmb_device_release_kept_memory(gDevice) : 0;
+  gPressureEvents[2]+=released;
+- trimTurnipBoCache(0);
++ trimTurnipBoCache(0,true);
+  if(released>0) {
+   // Follow-up trim after m2v-blocks finishes Wait::over -> vkFreeMemory asynchronously.
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*(int64_t)NSEC_PER_MSEC),
+-                 dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ trimTurnipBoCache(0); });
++                 dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ trimTurnipBoCache(0,true); });
+  }
+  return discarded;
+ }
+@@ -1460,7 +1482,26 @@ static void watchImportPressure() {
+ // authentication inside CFGetRetainCount, called from pruneHeldImports at a command buffer's completion).
+ static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
+  pruneHeldImports(false,gone);
+- gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
++ const auto mapKey=std::make_tuple(identity,address,bytes);
++ auto existing=gHeldImports.find(mapKey);
++ if(existing!=gHeldImports.end()) {
++  gHeldImportBytes=gHeldImportBytes>existing->second.bytes?gHeldImportBytes-existing->second.bytes:0;
++  existing->second={buffer,buffer.importedSurface,bytes,++gHeldImportUseSeq};
++ } else {
++  gHeldImports.emplace(mapKey,HeldImport{buffer,buffer.importedSurface,bytes,++gHeldImportUseSeq});
++ }
++ gHeldImportBytes+=bytes;
++ while(gHeldImports.size()>kHeldImportMaxCount || (gHeldImports.size()>1 && gHeldImportBytes>kHeldImportMaxBytes)) {
++  auto oldest=gHeldImports.end();
++  for(auto it=gHeldImports.begin();it!=gHeldImports.end();++it) {
++   if(it->first==mapKey)continue;
++   if(oldest==gHeldImports.end() || it->second.lastUse<oldest->second.lastUse)oldest=it;
++  }
++  if(oldest==gHeldImports.end())break;
++  gone.push_back(oldest->second.buffer);
++  gHeldImportBytes=gHeldImportBytes>oldest->second.bytes?gHeldImportBytes-oldest->second.bytes:0;
++  gHeldImports.erase(oldest);
++ }
+ }
+ static uint32_t surfaceSeed(const void *context);
+ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+@@ -1469,12 +1510,23 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
+  watchImportPressure();
+  std::vector<NBBuffer *> gone;   // declared before the lock: released after it
+- std::lock_guard<std::mutex> lock(gSurfaceImportLock);
++ std::unique_lock<std::mutex> lock(gSurfaceImportLock);
+  if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
+  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
++ if(!handle && isOomLastError()) {
++  CFRelease(surface);
++  pruneHeldImports(true,gone);
++  lock.unlock();
++  gone.clear();
++  reclaimDeviceMemoryForRetry(true);
++  lock.lock();
++  buffer=key?[gSurfaceImports objectForKey:key]:nil;
++  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
++  handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
++ }
+  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+  // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
+  // strictly after m2v unregisters the VkDeviceMemory in free_own().
+@@ -1706,7 +1758,12 @@ NB_RESOURCE_SPI
+    _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
+   return;
+  }
+- if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length)) {
++ bool replaced=nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length);
++ if(!replaced && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  replaced=nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length);
++ }
++ if(!replaced) {
+   NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+  } else if(_surface) {
+   // M4.8 P0-B1 cross-process coherence: bump kernel-global IOSurfaceGetSeed() strictly AFTER
+@@ -1723,7 +1780,12 @@ NB_RESOURCE_SPI
+  std::vector<uint8_t> rgba((size_t)width*height*4);
+  pvrtcDecode((const uint8_t *)bytes,length,width,height,twoBit,alpha,rgba.data());
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,width,height,1};
+- if(!nmb_texture_replace(_handle,region,level,slice,rgba.data(),(uint64_t)width*4,(uint64_t)width*4*height,rgba.size())) {
++ bool replaced=nmb_texture_replace(_handle,region,level,slice,rgba.data(),(uint64_t)width*4,(uint64_t)width*4*height,rgba.size());
++ if(!replaced && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  replaced=nmb_texture_replace(_handle,region,level,slice,rgba.data(),(uint64_t)width*4,(uint64_t)width*4*height,rgba.size());
++ }
++ if(!replaced) {
+   NBLOG(@"native-metal: PVRTC replaceRegion refused: %@",lastError());
+  } else if(_surface) {
+   IOSurfaceLock(_surface,0,nullptr);
+@@ -1779,6 +1841,10 @@ static uint64_t flushSurfaces(NSMutableSet *surfaces) {
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
++ }
+  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
+@@ -1826,6 +1892,12 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
+  NmbTexture *handle=nmb_texture_new_on_surface(gDevice,buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
+   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,surfaceYCbCrMatrix(surface),
+   seedContext ? surfaceSeed : nullptr, seedContext);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_texture_new_on_surface(gDevice,buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
++   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,surfaceYCbCrMatrix(surface),
++   seedContext ? surfaceSeed : nullptr, seedContext);
++ }
+  if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
+@@ -1861,6 +1933,10 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
++ }
+  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;
+@@ -5993,6 +6069,10 @@ static char dvmMemoryReleaseKey;
+         (unsigned long)d.usage,(unsigned long)d.resourceOptions,(int)d.allowGPUOptimizedContents,d);
+   if(offset!=UINT64_MAX)return nil;
+   handle=nmb_texture_new(gDevice,&descriptor);
++  if(!handle && isOomLastError()) {
++   reclaimDeviceMemoryForRetry();
++   handle=nmb_texture_new(gDevice,&descriptor);
++  }
+   if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
+  }
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+@@ -6214,6 +6294,10 @@ static void fillBaseLimits(id device);
+ - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
+  if(!d)return nil;
+  NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
++ }
+  if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
+  NBHeap *heap=[NBHeap new];heap.handle=handle;heap.options=d.resourceOptions;heap.heapType=d.type;return (id<MTLHeap>)heap;
+ }
+@@ -6282,12 +6366,20 @@ static void fillBaseLimits(id device);
+ }
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,nullptr);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_buffer_new(gDevice,length,options,nullptr);
++ }
+  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
+  if(!bytes)return nil;
+  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_buffer_new(gDevice,length,options,bytes);
++ }
+  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ }
+@@ -6295,6 +6387,10 @@ static void fillBaseLimits(id device);
+  if(!pointer)return nil;
+  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
++ }
+  if(!handle) {
+   if(context)(void)(__bridge_transfer id)context;
+   NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
+@@ -6305,7 +6401,12 @@ static void fillBaseLimits(id device);
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+- NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
++ NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);
++ if(!handle && isOomLastError()) {
++  reclaimDeviceMemoryForRetry();
++  handle=nmb_texture_new(gDevice,&descriptor);
++ }
++ noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(gLogTextures && textureLogTurn())
+   GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
+         (unsigned long long)gTexturesLogged.load(),(unsigned long long)descriptor.width,(unsigned long long)descriptor.height,

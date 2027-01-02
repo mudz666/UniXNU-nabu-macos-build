@@ -139,55 +139,97 @@ def node_name(node) -> str:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adt', required=True, type=Path, help='Input kernel.macho.adt')
-    parser.add_argument('--fw', required=True, type=Path, help='Input novatek_nt36523_fw.bin')
+    parser.add_argument('--fw', type=Path, default=None, help='Input novatek_nt36523_fw.bin (optional if only patching --product-name)')
     parser.add_argument('--out', required=True, type=Path, help='Output kernel.macho.adt (may equal --adt)')
     parser.add_argument('--swap-xy', type=int, default=0)
     parser.add_argument('--invert-x', type=int, default=0)
     parser.add_argument('--invert-y', type=int, default=0)
+    parser.add_argument('--product-name', type=str, default=None,
+                        help='Update ONLY product-name and product-description inside /product node')
     args = parser.parse_args()
+
+    if args.fw is None and args.product_name is None:
+        raise SystemExit('Must specify --fw and/or --product-name')
 
     adt_blob = args.adt.read_bytes()
     root, end = read_adt_node(adt_blob, 0)
     if end != len(adt_blob):
         raise SystemExit(f'ADT trailing bytes: {len(adt_blob) - end}')
 
-    fw_blob = args.fw.read_bytes()
-    parts, crc_bank = parse_nt36523_fw(fw_blob)
-    parts_blob = b''.join(struct.pack('<3I', sram, baddr, length) for sram, baddr, length in parts)
-    bank_blob = struct.pack('<6I', *crc_bank)
-
-    touch_props = [
-        make_prop('name', b'nabu-touch\0'),
-        make_prop('firmware', fw_blob),
-        make_prop('partitions', parts_blob),
-        make_prop('crc-bank', bank_blob),
-        make_prop('swap-xy', struct.pack('<I', args.swap_xy)),
-        make_prop('invert-x', struct.pack('<I', args.invert_x)),
-        make_prop('invert-y', struct.pack('<I', args.invert_y)),
-    ]
-    touch_node = (touch_props, [])
-
     root_props, root_children = root
-    filtered_children = [c for c in root_children if node_name(c) != 'nabu-touch']
-    filtered_children.append(touch_node)
-    new_blob = write_adt_node((root_props, filtered_children))
+    new_children = list(root_children)
+
+    fw_info = ''
+    if args.fw is not None:
+        fw_blob = args.fw.read_bytes()
+        parts, crc_bank = parse_nt36523_fw(fw_blob)
+        parts_blob = b''.join(struct.pack('<3I', sram, baddr, length) for sram, baddr, length in parts)
+        bank_blob = struct.pack('<6I', *crc_bank)
+
+        touch_props = [
+            make_prop('name', b'nabu-touch\0'),
+            make_prop('firmware', fw_blob),
+            make_prop('partitions', parts_blob),
+            make_prop('crc-bank', bank_blob),
+            make_prop('swap-xy', struct.pack('<I', args.swap_xy)),
+            make_prop('invert-x', struct.pack('<I', args.invert_x)),
+            make_prop('invert-y', struct.pack('<I', args.invert_y)),
+        ]
+        touch_node = (touch_props, [])
+        new_children = [c for c in new_children if node_name(c) != 'nabu-touch']
+        new_children.append(touch_node)
+        fw_info = (
+            f'fw={len(fw_blob)}B parts={len(parts)} ({len(parts_blob)}B) '
+            f'crc-bank=24B swap={args.swap_xy} invx={args.invert_x} invy={args.invert_y} '
+        )
+
+    prod_info = ''
+    if args.product_name is not None:
+        pname_bytes = args.product_name.encode('utf-8') + b'\0'
+        found_product = False
+        updated_children = []
+        for c in new_children:
+            if node_name(c) == 'product':
+                found_product = True
+                c_props, c_sub = c
+                new_props = []
+                saw_pn = False
+                saw_pd = False
+                for raw_name, raw_len, data in c_props:
+                    key = raw_name.split(b'\0', 1)[0].decode('ascii', 'replace')
+                    if key == 'product-name':
+                        new_props.append(make_prop('product-name', pname_bytes))
+                        saw_pn = True
+                    elif key == 'product-description':
+                        new_props.append(make_prop('product-description', pname_bytes))
+                        saw_pd = True
+                    else:
+                        new_props.append((raw_name, raw_len, data))
+                if not saw_pn:
+                    new_props.append(make_prop('product-name', pname_bytes))
+                if not saw_pd:
+                    new_props.append(make_prop('product-description', pname_bytes))
+                updated_children.append((new_props, c_sub))
+            else:
+                updated_children.append(c)
+        if not found_product:
+            raise SystemExit('/product node not found in ADT')
+        new_children = updated_children
+        prod_info = f'product-name="{args.product_name}" '
+
+    new_blob = write_adt_node((root_props, new_children))
 
     # Round-trip self-check
     check_root, check_end = read_adt_node(new_blob, 0)
     if check_end != len(new_blob):
         raise SystemExit('Round-trip ADT length mismatch')
     names = [node_name(c) for c in check_root[1]]
-    if 'nabu-touch' not in names:
+    if args.fw is not None and 'nabu-touch' not in names:
         raise SystemExit('Injected /nabu-touch missing after round-trip')
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(new_blob)
-    print(
-        f'Injected /nabu-touch into {args.out}: '
-        f'fw={len(fw_blob)}B parts={len(parts)} ({len(parts_blob)}B) '
-        f'crc-bank=24B swap={args.swap_xy} invx={args.invert_x} invy={args.invert_y} '
-        f'adt={len(adt_blob)}B -> {len(new_blob)}B'
-    )
+    print(f'Updated {args.out}: {fw_info}{prod_info}adt={len(adt_blob)}B -> {len(new_blob)}B')
 
 
 if __name__ == '__main__':

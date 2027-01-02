@@ -454,77 +454,168 @@ struct Frame {
 }  // namespace
 
 // --------------------------------------------------------- HID descriptor
+// Report 1: ten fingers (Tip Switch, Touch Valid, Contact Identifier, X, Y), then Contact Count.
+// Total report length = 1 + 10*6 + 1 = 62 bytes.
+#define FINGER_DESC \
+  0x09,0x22,0xa1,0x02, 0x09,0x42,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02, 0x09,0x47,0x81,0x02, \
+  0x75,0x06,0x95,0x01,0x81,0x03, 0x09,0x51,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02, \
+  0x05,0x01,0x09,0x30,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02, 0x09,0x31,0x81,0x02, 0x05,0x0d, 0xc0,
+static const unsigned char kTouchDescriptorDigitizer[] = {
+  0x05,0x0d,0x09,0x04,0xa1,0x01,0x85,0x01,
+  FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
+  FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
+  0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
+};
+
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// Standard Absolute Mouse/Pointer HID descriptor for macOS 27.3:
-// 5-byte Input Report (no Report ID):
-//   byte 0: bit 0 = Button 1 (Left Click), bits 1..7 = constant padding
-//   byte 1..2: Absolute X (uint16_t LE, 0..1600 portrait / 0..2560 landscape 270)
-//   byte 3..4: Absolute Y (uint16_t LE, 0..2560 portrait / 0..1600 landscape 270)
+// Fallback (nabu-touch-mode=0): Composite Absolute Mouse + Keyboard HID descriptor for macOS 27.3:
+// Report ID 1 (8 bytes): [0x01, buttons(2b+6b pad), x_lo, x_hi, y_lo, y_hi, wheel_v(i8), pan_h(i8)]
+// Report ID 2 (9 bytes): [0x02, modifiers(8b), reserved(0), key0..key5]
 static const unsigned char kTouchDescriptor[] = {
+  // Report ID 1: Mouse (Left/Right + Abs X/Y 0..1599 x 0..2559 + Wheel + AC Pan)
   0x05,0x01,             // Usage Page (Generic Desktop)
   0x09,0x02,             // Usage (Mouse)
   0xa1,0x01,             // Collection (Application)
+  0x85,0x01,             //   Report ID (1)
   0x09,0x01,             //   Usage (Pointer)
   0xa1,0x00,             //   Collection (Physical)
   0x05,0x09,             //     Usage Page (Button)
   0x19,0x01,             //     Usage Minimum (Button 1)
-  0x29,0x01,             //     Usage Maximum (Button 1)
+  0x29,0x02,             //     Usage Maximum (Button 2)
   0x15,0x00,             //     Logical Minimum (0)
   0x25,0x01,             //     Logical Maximum (1)
-  0x95,0x01,             //     Report Count (1)
+  0x95,0x02,             //     Report Count (2)
   0x75,0x01,             //     Report Size (1)
   0x81,0x02,             //     Input (Data, Variable, Absolute)
   0x95,0x01,             //     Report Count (1)
-  0x75,0x07,             //     Report Size (7)
+  0x75,0x06,             //     Report Size (6)
   0x81,0x03,             //     Input (Constant, Variable, Absolute)
   0x05,0x01,             //     Usage Page (Generic Desktop)
   0x09,0x30,             //     Usage (X)
   0x15,0x00,             //     Logical Minimum (0)
-  0x26,0x40,0x06,        //     Logical Maximum (1600)
+  0x26,0x3f,0x06,        //     Logical Maximum (1599)
   0x75,0x10,             //     Report Size (16)
   0x95,0x01,             //     Report Count (1)
   0x81,0x02,             //     Input (Data, Variable, Absolute)
   0x09,0x31,             //     Usage (Y)
   0x15,0x00,             //     Logical Minimum (0)
-  0x26,0x00,0x0a,        //     Logical Maximum (2560)
+  0x26,0xff,0x09,        //     Logical Maximum (2559)
   0x75,0x10,             //     Report Size (16)
   0x95,0x01,             //     Report Count (1)
   0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0x09,0x38,             //     Usage (Wheel)
+  0x15,0x81,             //     Logical Minimum (-127)
+  0x25,0x7f,             //     Logical Maximum (127)
+  0x75,0x08,             //     Report Size (8)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x06,             //     Input (Data, Variable, Relative)
+  0x05,0x0c,             //     Usage Page (Consumer)
+  0x0a,0x38,0x02,        //     Usage (AC Pan)
+  0x15,0x81,             //     Logical Minimum (-127)
+  0x25,0x7f,             //     Logical Maximum (127)
+  0x75,0x08,             //     Report Size (8)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x06,             //     Input (Data, Variable, Relative)
   0xc0,                  //   End Collection (Physical)
+  0xc0,                  // End Collection (Application)
+  // Report ID 2: Keyboard (Modifiers + Reserved + 6 Keycodes)
+  0x05,0x01,             // Usage Page (Generic Desktop)
+  0x09,0x06,             // Usage (Keyboard)
+  0xa1,0x01,             // Collection (Application)
+  0x85,0x02,             //   Report ID (2)
+  0x05,0x07,             //   Usage Page (Keyboard/Keypad)
+  0x19,0xe0,             //   Usage Minimum (Left Control)
+  0x29,0xe7,             //   Usage Maximum (Right GUI)
+  0x15,0x00,             //   Logical Minimum (0)
+  0x25,0x01,             //   Logical Maximum (1)
+  0x75,0x01,             //   Report Size (1)
+  0x95,0x08,             //   Report Count (8)
+  0x81,0x02,             //   Input (Data, Variable, Absolute)
+  0x95,0x01,             //   Report Count (1)
+  0x75,0x08,             //   Report Size (8)
+  0x81,0x01,             //   Input (Constant, Array, Absolute)
+  0x95,0x06,             //   Report Count (6)
+  0x75,0x08,             //   Report Size (8)
+  0x15,0x00,             //   Logical Minimum (0)
+  0x25,0x65,             //   Logical Maximum (101)
+  0x05,0x07,             //   Usage Page (Keyboard/Keypad)
+  0x19,0x00,             //   Usage Minimum (0)
+  0x29,0x65,             //   Usage Maximum (101)
+  0x81,0x00,             //   Input (Data, Array, Absolute)
   0xc0                   // End Collection (Application)
 };
 
 static const unsigned char kTouchDescriptorRot270[] = {
+  // Report ID 1: Mouse (Left/Right + Abs X/Y 0..2559 x 0..1599 + Wheel + AC Pan)
   0x05,0x01,             // Usage Page (Generic Desktop)
   0x09,0x02,             // Usage (Mouse)
   0xa1,0x01,             // Collection (Application)
+  0x85,0x01,             //   Report ID (1)
   0x09,0x01,             //   Usage (Pointer)
   0xa1,0x00,             //   Collection (Physical)
   0x05,0x09,             //     Usage Page (Button)
   0x19,0x01,             //     Usage Minimum (Button 1)
-  0x29,0x01,             //     Usage Maximum (Button 1)
+  0x29,0x02,             //     Usage Maximum (Button 2)
   0x15,0x00,             //     Logical Minimum (0)
   0x25,0x01,             //     Logical Maximum (1)
-  0x95,0x01,             //     Report Count (1)
+  0x95,0x02,             //     Report Count (2)
   0x75,0x01,             //     Report Size (1)
   0x81,0x02,             //     Input (Data, Variable, Absolute)
   0x95,0x01,             //     Report Count (1)
-  0x75,0x07,             //     Report Size (7)
+  0x75,0x06,             //     Report Size (6)
   0x81,0x03,             //     Input (Constant, Variable, Absolute)
   0x05,0x01,             //     Usage Page (Generic Desktop)
   0x09,0x30,             //     Usage (X)
   0x15,0x00,             //     Logical Minimum (0)
-  0x26,0x00,0x0a,        //     Logical Maximum (2560)
+  0x26,0xff,0x09,        //     Logical Maximum (2559)
   0x75,0x10,             //     Report Size (16)
   0x95,0x01,             //     Report Count (1)
   0x81,0x02,             //     Input (Data, Variable, Absolute)
   0x09,0x31,             //     Usage (Y)
   0x15,0x00,             //     Logical Minimum (0)
-  0x26,0x40,0x06,        //     Logical Maximum (1600)
+  0x26,0x3f,0x06,        //     Logical Maximum (1599)
   0x75,0x10,             //     Report Size (16)
   0x95,0x01,             //     Report Count (1)
   0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0x09,0x38,             //     Usage (Wheel)
+  0x15,0x81,             //     Logical Minimum (-127)
+  0x25,0x7f,             //     Logical Maximum (127)
+  0x75,0x08,             //     Report Size (8)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x06,             //     Input (Data, Variable, Relative)
+  0x05,0x0c,             //     Usage Page (Consumer)
+  0x0a,0x38,0x02,        //     Usage (AC Pan)
+  0x15,0x81,             //     Logical Minimum (-127)
+  0x25,0x7f,             //     Logical Maximum (127)
+  0x75,0x08,             //     Report Size (8)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x06,             //     Input (Data, Variable, Relative)
   0xc0,                  //   End Collection (Physical)
+  0xc0,                  // End Collection (Application)
+  // Report ID 2: Keyboard (Modifiers + Reserved + 6 Keycodes)
+  0x05,0x01,             // Usage Page (Generic Desktop)
+  0x09,0x06,             // Usage (Keyboard)
+  0xa1,0x01,             // Collection (Application)
+  0x85,0x02,             //   Report ID (2)
+  0x05,0x07,             //   Usage Page (Keyboard/Keypad)
+  0x19,0xe0,             //   Usage Minimum (Left Control)
+  0x29,0xe7,             //   Usage Maximum (Right GUI)
+  0x15,0x00,             //   Logical Minimum (0)
+  0x25,0x01,             //   Logical Maximum (1)
+  0x75,0x01,             //   Report Size (1)
+  0x95,0x08,             //   Report Count (8)
+  0x81,0x02,             //   Input (Data, Variable, Absolute)
+  0x95,0x01,             //   Report Count (1)
+  0x75,0x08,             //   Report Size (8)
+  0x81,0x01,             //   Input (Constant, Array, Absolute)
+  0x95,0x06,             //   Report Count (6)
+  0x75,0x08,             //   Report Size (8)
+  0x15,0x00,             //   Logical Minimum (0)
+  0x25,0x65,             //   Logical Maximum (101)
+  0x05,0x07,             //   Usage Page (Keyboard/Keypad)
+  0x19,0x00,             //   Usage Minimum (0)
+  0x29,0x65,             //   Usage Maximum (101)
+  0x81,0x00,             //   Input (Data, Array, Absolute)
   0xc0                   // End Collection (Application)
 };
 
@@ -539,18 +630,20 @@ static bool nabuTouchRotate270() {
   }
   return c != 0;
 }
-#else
-// Report 1: ten fingers (Tip Switch, Touch Valid, Contact Identifier, X, Y), then Contact Count.
-#define FINGER_DESC \
-  0x09,0x22,0xa1,0x02, 0x09,0x42,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02, 0x09,0x47,0x81,0x02, \
-  0x75,0x06,0x95,0x01,0x81,0x03, 0x09,0x51,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02, \
-  0x05,0x01,0x09,0x30,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02, 0x09,0x31,0x81,0x02, 0x05,0x0d, 0xc0,
-static const unsigned char kTouchDescriptor[] = {
-  0x05,0x0d,0x09,0x04,0xa1,0x01,0x85,0x01,
-  FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
-  FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
-  0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
-};
+
+// Boot-arg selector: nabu-touch-mode=1 (default) = Native macOS 27.3 Direct Multi-Touch Digitizer (0x0D/0x04),
+// nabu-touch-mode=0 = v62 Mouse+Gestures composite HID fallback (0x01/0x02 + Keyboard).
+static bool nabuTouchUseDigitizer() {
+  static int8_t cached = -1;
+  int8_t c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (c < 0) {
+    uint32_t mode = 1;
+    PE_parse_boot_argn("nabu-touch-mode", &mode, sizeof(mode));
+    c = (mode != 0u) ? 1 : 0;
+    __atomic_store_n(&cached, c, __ATOMIC_RELEASE);
+  }
+  return c != 0;
+}
 #endif
 
 class NabuTouchHid : public IOHIDDevice {
@@ -559,12 +652,23 @@ class NabuTouchHid : public IOHIDDevice {
   bool eventDriverFound = false;
   unsigned reportLogCount = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  enum class GestureState : uint8_t { Idle, OneFingerPending, OneFingerDrag, TwoFinger, ThreeFinger };
   char containerUuid[37] = {};
   uint64_t readyDeadline = 0;
-  int pointerId = -1;
-  bool waitForLift = false;
-  bool releasePending = false;
+  GestureState gState = GestureState::Idle;
+  bool leftBtnDown = false;
+  uint64_t gDownMach = 0;
+  uint16_t gDownX = 0, gDownY = 0;
   uint16_t lastPtrX = 800, lastPtrY = 1280;
+  uint64_t gTwoDownMach = 0;
+  int32_t gTwoStartMx = 0, gTwoStartMy = 0;
+  int32_t gTwoPrevMx = 0, gTwoPrevMy = 0;
+  int32_t gTwoAnchorDist = 0, gTwoPrevDist = 0;
+  int32_t gTwoMaxMove = 0;
+  int32_t gScrollAccX = 0, gScrollAccY = 0;
+  bool gTwoDidScrollOrZoom = false;
+  int32_t gThreeStartCx = 0, gThreeStartCy = 0;
+  bool gThreeFired = false;
 #endif
 #if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
   bool edgeEnabled = true;
@@ -663,6 +767,9 @@ class NabuTouchHid : public IOHIDDevice {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         driver->setProperty("Built-In", true);
         driver->setProperty("DisplayIntegrated", true);
+        if (nabuTouchUseDigitizer()) {
+          driver->setProperty("DigitizerCollectionDispatch", true);
+        }
         if (containerUuid[0]) {
           driver->setProperty("kUSBContainerID", containerUuid);
           driver->setProperty("displayUUID", containerUuid);
@@ -670,6 +777,9 @@ class NabuTouchHid : public IOHIDDevice {
         if (IORegistryEntry *iface = driver->getParentEntry(gIOServicePlane)) {
           iface->setProperty("Built-In", true);
           iface->setProperty("DisplayIntegrated", true);
+          if (nabuTouchUseDigitizer()) {
+            iface->setProperty("DigitizerCollectionDispatch", true);
+          }
           if (containerUuid[0]) {
             iface->setProperty("kUSBContainerID", containerUuid);
             iface->setProperty("displayUUID", containerUuid);
@@ -692,14 +802,57 @@ class NabuTouchHid : public IOHIDDevice {
   }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-  bool sendPointerReport(uint8_t buttons, uint16_t x, uint16_t y)
+  static uint64_t msToMach(uint64_t ms)
   {
-    unsigned char report[5] = {
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime(ms * 1000000ull, &delta);
+    return delta;
+  }
+
+  static uint32_t isqrt32(uint64_t n)
+  {
+    uint64_t r = 0, bit = 1ull << 30;
+    while (bit > n) { bit >>= 2; }
+    while (bit != 0) {
+      if (n >= r + bit) {
+        n -= r + bit;
+        r = (r >> 1) + bit;
+      } else {
+        r >>= 1;
+      }
+      bit >>= 2;
+    }
+    return static_cast<uint32_t>(r);
+  }
+
+  static void mapTouchCoord(int rawX, int rawY, uint16_t *outX, uint16_t *outY)
+  {
+    const uint32_t tx = (rawX < 0) ? 0u : static_cast<uint32_t>(rawX);
+    const uint32_t ty = (rawY < 0) ? 0u : static_cast<uint32_t>(rawY);
+    if (nabuTouchRotate270()) {
+      const uint32_t lx = (ty <= 2559u) ? ty : 2559u;
+      const uint32_t ly = (tx <= 1599u) ? (1599u - tx) : 0u;
+      *outX = static_cast<uint16_t>(lx);
+      *outY = static_cast<uint16_t>(ly);
+    } else {
+      const uint32_t lx = (tx <= 1599u) ? tx : 1599u;
+      const uint32_t ly = (ty <= 2559u) ? ty : 2559u;
+      *outX = static_cast<uint16_t>(lx);
+      *outY = static_cast<uint16_t>(ly);
+    }
+  }
+
+  void sendPointerReport(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheelV = 0, int8_t panH = 0)
+  {
+    unsigned char report[8] = {
+      0x01,
       buttons,
       static_cast<unsigned char>(x & 0xff),
       static_cast<unsigned char>((x >> 8) & 0xff),
       static_cast<unsigned char>(y & 0xff),
       static_cast<unsigned char>((y >> 8) & 0xff),
+      static_cast<unsigned char>(wheelV),
+      static_cast<unsigned char>(panH),
     };
     IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
 #ifdef NABU_TOUCH_SOURCE_API
@@ -712,10 +865,107 @@ class NabuTouchHid : public IOHIDDevice {
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
     if (result != kIOReturnSuccess && reportLogCount < 4) {
       reportLogCount++;
-      TLOG("HID pointer report err #%u btn=%u x=%u y=%u result=%#x drv=%d",
-           reportLogCount, buttons, x, y, static_cast<unsigned>(result), eventDriverFound ? 1 : 0);
+      TLOG("HID pointer report err #%u btn=%u x=%u y=%u w=%d p=%d result=%#x drv=%d",
+           reportLogCount, buttons, x, y, static_cast<int>(wheelV), static_cast<int>(panH),
+           static_cast<unsigned>(result), eventDriverFound ? 1 : 0);
     }
-    return result == kIOReturnSuccess;
+  }
+
+  void sendKeyReport(uint8_t mods, uint8_t keycode)
+  {
+    unsigned char report[9] = {
+      0x02, mods, 0x00, keycode, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+#ifdef NABU_TOUCH_SOURCE_API
+    IOReturn result = buffer ? handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
+#else
+    IOReturn result = buffer ? handleReport(buffer, 0, 0) : kIOReturnNoMemory;
+#endif
+    OSSafeReleaseNULL(buffer);
+    nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
+    nabu_touch_stats[5] = static_cast<uint32_t>(result);
+    if (result != kIOReturnSuccess && reportLogCount < 4) {
+      reportLogCount++;
+      TLOG("HID key report err #%u mods=%#x key=%#x result=%#x",
+           reportLogCount, mods, keycode, static_cast<unsigned>(result));
+    }
+  }
+
+  void sendKeyTap(uint8_t mods, uint8_t keycode)
+  {
+    sendKeyReport(mods, keycode);
+    sendKeyReport(0x00, 0x00);
+  }
+
+  void sendDigitizer(const Frame &frame)
+  {
+    unsigned char report[1 + kFingers * 6 + 1] = {1};
+    int curSx[kFingers] = {}, curSy[kFingers] = {};
+    unsigned slot = 0;
+    const bool rot270 = nabuTouchRotate270();
+    for (unsigned i = 0; i < frame.count && slot < kFingers; ++i, ++slot) {
+      const int rawX = frame.xs[i] < 0 ? 0 : (frame.xs[i] > 1599 ? 1599 : frame.xs[i]);
+      const int rawY = frame.ys[i] < 0 ? 0 : (frame.ys[i] > 2559 ? 2559 : frame.ys[i]);
+      int sx = 0, sy = 0;
+      if (rot270) {
+        const int lx = rawY;
+        const int ly = 1599 - rawX;
+        sx = static_cast<int>((static_cast<long long>(lx) * 32767) / 2559);
+        sy = static_cast<int>((static_cast<long long>(ly) * 32767) / 1599);
+      } else {
+        sx = static_cast<int>((static_cast<long long>(rawX) * 32767) / 1599);
+        sy = static_cast<int>((static_cast<long long>(rawY) * 32767) / 2559);
+      }
+      curSx[slot] = sx;
+      curSy[slot] = sy;
+      unsigned char *f = report + 1 + slot * 6;
+      f[0] = 3;   // tip + valid
+      f[1] = static_cast<unsigned char>(frame.ids[i]);
+      f[2] = static_cast<unsigned char>(sx & 0xff);
+      f[3] = static_cast<unsigned char>((sx >> 8) & 0xff);
+      f[4] = static_cast<unsigned char>(sy & 0xff);
+      f[5] = static_cast<unsigned char>((sy >> 8) & 0xff);
+    }
+    const unsigned down = slot;
+    // Identifiers that were down in the previous frame and are now gone: tip-up at last scaled position.
+    for (unsigned j = 0; j < kFingers; ++j) {
+      const int id = prevIds[j];
+      if (id < 0) { continue; }
+      bool kept = false;
+      for (unsigned i = 0; i < down && !kept; ++i) { kept = frame.ids[i] == id; }
+      if (kept || slot >= kFingers) { continue; }
+      unsigned char *f = report + 1 + slot * 6;
+      f[0] = 2;   // tip up + valid
+      f[1] = static_cast<unsigned char>(id);
+      f[2] = static_cast<unsigned char>(prevX[j] & 0xff);
+      f[3] = static_cast<unsigned char>((prevX[j] >> 8) & 0xff);
+      f[4] = static_cast<unsigned char>(prevY[j] & 0xff);
+      f[5] = static_cast<unsigned char>((prevY[j] >> 8) & 0xff);
+      ++slot;
+    }
+    for (unsigned j = 0; j < kFingers; ++j) {
+      prevIds[j] = j < down ? frame.ids[j] : -1;
+      if (j < down) { prevX[j] = curSx[j]; prevY[j] = curSy[j]; }
+    }
+    if (!slot) { return; }
+    report[1 + kFingers * 6] = static_cast<unsigned char>(slot);
+    IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+#ifdef NABU_TOUCH_SOURCE_API
+    IOReturn result = buffer ? handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
+#else
+    IOReturn result = buffer ? handleReport(buffer, 0, 0) : kIOReturnNoMemory;
+#endif
+    OSSafeReleaseNULL(buffer);
+    nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
+    nabu_touch_stats[5] = static_cast<uint32_t>(result);
+    if (reportLogCount < 3) {
+      reportLogCount++;
+      const unsigned x0 = static_cast<unsigned>(report[3]) | (static_cast<unsigned>(report[4]) << 8);
+      const unsigned y0 = static_cast<unsigned>(report[5]) | (static_cast<unsigned>(report[6]) << 8);
+      TLOG("digitizer report #%u down=%u total=%u x0=%u y0=%u res=%#x",
+           reportLogCount, down, slot, x0, y0, static_cast<unsigned>(result));
+    }
   }
 #endif
 
@@ -725,48 +975,186 @@ class NabuTouchHid : public IOHIDDevice {
     // Check eventDriver attachment (logs once), but never block reports forever:
     // once either eventDriver is attached or 15s elapsed since start(), always dispatch.
     if (!hasEventDriver() && mach_absolute_time() < readyDeadline) { return; }
-    // Slot order can change when another contact lands. A drag belongs to
-    // the original controller ID until it lifts, never to its replacement.
-    if (releasePending) {
-      if (!sendPointerReport(0x00, lastPtrX, lastPtrY)) return;
-      pointerId = -1;
-      releasePending = false;
+    if (nabuTouchUseDigitizer()) {
+      sendDigitizer(frame);
+      return;
     }
-    if (!frame.count) waitForLift = false;
-    if (waitForLift) return;
-    unsigned primary = 0;
-    if (pointerId >= 0) {
-      while (primary < frame.count && frame.ids[primary] != pointerId) ++primary;
-      if (primary == frame.count) {
-        waitForLift = frame.count != 0;
-        releasePending = !sendPointerReport(0x00, lastPtrX, lastPtrY);
-        if (!releasePending) pointerId = -1;
+    const uint64_t now = mach_absolute_time();
+    const unsigned count = (frame.count < kFingers) ? frame.count : kFingers;
+    uint16_t cx[kFingers], cy[kFingers];
+    for (unsigned i = 0; i < count; ++i) {
+      mapTouchCoord(frame.xs[i], frame.ys[i], &cx[i], &cy[i]);
+    }
+
+    if (count == 0) {
+      if (gState == GestureState::OneFingerPending) {
+        lastPtrX = gDownX;
+        lastPtrY = gDownY;
+        sendPointerReport(0x01, gDownX, gDownY, 0, 0);
+        sendPointerReport(0x00, gDownX, gDownY, 0, 0);
+      } else if (leftBtnDown || gState == GestureState::OneFingerDrag) {
+        sendPointerReport(0x00, lastPtrX, lastPtrY, 0, 0);
+      } else if (gState == GestureState::TwoFinger) {
+        if (!gTwoDidScrollOrZoom && gTwoMaxMove < 28 && (now - gTwoDownMach) <= msToMach(280)) {
+          const uint16_t rx = static_cast<uint16_t>(gTwoStartMx);
+          const uint16_t ry = static_cast<uint16_t>(gTwoStartMy);
+          lastPtrX = rx;
+          lastPtrY = ry;
+          sendPointerReport(0x02, rx, ry, 0, 0);
+          sendPointerReport(0x00, rx, ry, 0, 0);
+        }
+      }
+      leftBtnDown = false;
+      gState = GestureState::Idle;
+      return;
+    }
+
+    if (count >= 3) {
+      int32_t sumX = 0, sumY = 0;
+      for (unsigned i = 0; i < count; ++i) {
+        sumX += cx[i];
+        sumY += cy[i];
+      }
+      const int32_t centX = sumX / static_cast<int32_t>(count);
+      const int32_t centY = sumY / static_cast<int32_t>(count);
+      if (gState != GestureState::ThreeFinger) {
+        if (leftBtnDown) {
+          sendPointerReport(0x00, lastPtrX, lastPtrY, 0, 0);
+          leftBtnDown = false;
+        }
+        gState = GestureState::ThreeFinger;
+        gThreeStartCx = centX;
+        gThreeStartCy = centY;
+        gThreeFired = false;
+      } else if (!gThreeFired) {
+        const int32_t dx = centX - gThreeStartCx;
+        const int32_t dy = centY - gThreeStartCy;
+        const int32_t adx = (dx < 0) ? -dx : dx;
+        const int32_t ady = (dy < 0) ? -dy : dy;
+        if (dy < -120 && ady > adx) {
+          sendKeyTap(0x01, 0x52);  // Ctrl+Up: Mission Control
+          gThreeFired = true;
+        } else if (dx < -120 && adx > ady) {
+          sendKeyTap(0x01, 0x4f);  // Ctrl+Right: Next Space
+          gThreeFired = true;
+        } else if (dx > 120 && adx > ady) {
+          sendKeyTap(0x01, 0x50);  // Ctrl+Left: Previous Space
+          gThreeFired = true;
+        }
+      }
+      return;
+    }
+
+    if (count == 2) {
+      if (gState == GestureState::ThreeFinger) { return; }
+      const int32_t mx = (static_cast<int32_t>(cx[0]) + static_cast<int32_t>(cx[1])) / 2;
+      const int32_t my = (static_cast<int32_t>(cy[0]) + static_cast<int32_t>(cy[1])) / 2;
+      const int64_t fdx = static_cast<int64_t>(cx[1]) - static_cast<int64_t>(cx[0]);
+      const int64_t fdy = static_cast<int64_t>(cy[1]) - static_cast<int64_t>(cy[0]);
+      const int32_t dist = static_cast<int32_t>(isqrt32(static_cast<uint64_t>(fdx * fdx + fdy * fdy)));
+
+      if (gState != GestureState::TwoFinger) {
+        if (leftBtnDown) {
+          sendPointerReport(0x00, lastPtrX, lastPtrY, 0, 0);
+          leftBtnDown = false;
+        }
+        gState = GestureState::TwoFinger;
+        gTwoDownMach = now;
+        gTwoStartMx = gTwoPrevMx = mx;
+        gTwoStartMy = gTwoPrevMy = my;
+        gTwoAnchorDist = gTwoPrevDist = dist;
+        gTwoMaxMove = 0;
+        gScrollAccX = 0;
+        gScrollAccY = 0;
+        gTwoDidScrollOrZoom = false;
+        lastPtrX = static_cast<uint16_t>(mx);
+        lastPtrY = static_cast<uint16_t>(my);
+        sendPointerReport(0x00, lastPtrX, lastPtrY, 0, 0);
         return;
       }
-    }
-    if (frame.count > 0) {
-      const uint32_t tx = static_cast<uint32_t>(frame.xs[primary]);
-      const uint32_t ty = static_cast<uint32_t>(frame.ys[primary]);
-      uint16_t x, y;
-      if (nabuTouchRotate270()) {
-        // Portrait (tx: 0..1599, ty: 0..2559) -> Landscape 270 (lx = ty: 0..2559, ly = 1599 - tx: 0..1599)
-        const uint32_t lx = (ty <= 2559u) ? ty : 2559u;
-        const uint32_t ly = (tx <= 1599u) ? (1599u - tx) : 0u;
-        x = static_cast<uint16_t>(lx);
-        y = static_cast<uint16_t>(ly);
+
+      const int64_t smx = static_cast<int64_t>(mx - gTwoStartMx);
+      const int64_t smy = static_cast<int64_t>(my - gTwoStartMy);
+      const int32_t centroidDelta = static_cast<int32_t>(isqrt32(static_cast<uint64_t>(smx * smx + smy * smy)));
+      if (centroidDelta > gTwoMaxMove) { gTwoMaxMove = centroidDelta; }
+
+      const int32_t dmx = mx - gTwoPrevMx;
+      const int32_t dmy = my - gTwoPrevMy;
+      const int32_t distDelta = dist - gTwoAnchorDist;
+      const int32_t absDistDelta = (distDelta < 0) ? -distDelta : distDelta;
+      const int32_t stepDist = dist - gTwoPrevDist;
+      const int32_t absStepDist = (stepDist < 0) ? -stepDist : stepDist;
+      const int32_t absStepCent = ((dmx < 0) ? -dmx : dmx) + ((dmy < 0) ? -dmy : dmy);
+
+      if (absDistDelta >= 110 && (absDistDelta > centroidDelta || absStepDist > absStepCent)) {
+        if (distDelta > 0) {
+          sendKeyTap(0x08, 0x2e);  // Cmd+= (Zoom In)
+        } else {
+          sendKeyTap(0x08, 0x2d);  // Cmd+- (Zoom Out)
+        }
+        gTwoAnchorDist = dist;
+        gTwoStartMx = mx;
+        gTwoStartMy = my;
+        gScrollAccX = 0;
+        gScrollAccY = 0;
+        gTwoDidScrollOrZoom = true;
       } else {
-        x = static_cast<uint16_t>(tx);
-        y = static_cast<uint16_t>(ty);
+        gScrollAccX += dmx;
+        gScrollAccY += dmy;
+        const int32_t stepsY = gScrollAccY / 18;
+        const int32_t stepsX = gScrollAccX / 18;
+        gScrollAccY -= stepsY * 18;
+        gScrollAccX -= stepsX * 18;
+        int32_t wheel = -stepsY;
+        int32_t pan = stepsX;
+        if (wheel > 12) { wheel = 12; }
+        if (wheel < -12) { wheel = -12; }
+        if (pan > 12) { pan = 12; }
+        if (pan < -12) { pan = -12; }
+        if (wheel != 0 || pan != 0) {
+          gTwoDidScrollOrZoom = true;
+          sendPointerReport(0x00, lastPtrX, lastPtrY, static_cast<int8_t>(wheel), static_cast<int8_t>(pan));
+        }
       }
-      if (pointerId < 0) {
-        // Position cursor at (x, y) before asserting Left Button so hover/Dock targets see it first.
-        sendPointerReport(0x00, x, y);
+      gTwoPrevMx = mx;
+      gTwoPrevMy = my;
+      gTwoPrevDist = dist;
+      return;
+    }
+
+    // count == 1
+    if (gState == GestureState::TwoFinger || gState == GestureState::ThreeFinger) {
+      // Wait for all fingers to lift before starting a fresh 1-finger gesture.
+      return;
+    }
+    const uint16_t x = cx[0], y = cy[0];
+    if (gState == GestureState::Idle) {
+      gState = GestureState::OneFingerPending;
+      gDownMach = now;
+      gDownX = x;
+      gDownY = y;
+      lastPtrX = x;
+      lastPtrY = y;
+      leftBtnDown = false;
+      sendPointerReport(0x00, x, y, 0, 0);
+    } else if (gState == GestureState::OneFingerPending) {
+      const int32_t dx = static_cast<int32_t>(x) - static_cast<int32_t>(gDownX);
+      const int32_t dy = static_cast<int32_t>(y) - static_cast<int32_t>(gDownY);
+      const uint32_t distSq = static_cast<uint32_t>(dx * dx + dy * dy);
+      lastPtrX = x;
+      lastPtrY = y;
+      if (distSq > 14u * 14u || (now - gDownMach) >= msToMach(35)) {
+        gState = GestureState::OneFingerDrag;
+        leftBtnDown = true;
+        sendPointerReport(0x01, x, y, 0, 0);
+      } else {
+        sendPointerReport(0x00, x, y, 0, 0);
       }
-      if (sendPointerReport(0x01, x, y)) {
-        pointerId = frame.ids[primary];
-        lastPtrX = x;
-        lastPtrY = y;
-      }
+    } else {
+      lastPtrX = x;
+      lastPtrY = y;
+      leftBtnDown = true;
+      sendPointerReport(0x01, x, y, 0, 0);
     }
 #else
     if (!hasEventDriver()) { return; }
@@ -820,24 +1208,13 @@ class NabuTouchHid : public IOHIDDevice {
   {
     NabuTouchHid *self = OSDynamicCast(NabuTouchHid, owner);
     if (self) { (void)self->hasEventDriver(); }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if (self && self->releasePending &&
-        self->sendPointerReport(0x00, self->lastPtrX, self->lastPtrY)) {
-      self->pointerId = -1;
-      self->releasePending = false;
-    }
-#endif
     return kIOReturnSuccess;
   }
 
 public:
   void probeEventDriver()
   {
-    bool needed = !eventDriverFound;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    needed = needed || releasePending;
-#endif
-    if (needed && inputLoop) {
+    if (!eventDriverFound && inputLoop) {
       inputLoop->runAction(&NabuTouchHid::probeDriverAction, this);
     }
   }
@@ -859,11 +1236,21 @@ public:
   {
     if (!out) { return kIOReturnBadArgument; }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    const unsigned char *desc = nabuTouchRotate270() ? kTouchDescriptorRot270 : kTouchDescriptor;
-    const size_t descLen = nabuTouchRotate270() ? sizeof(kTouchDescriptorRot270) : sizeof(kTouchDescriptor);
+    const unsigned char *desc = nullptr;
+    size_t descLen = 0;
+    if (nabuTouchUseDigitizer()) {
+      desc = kTouchDescriptorDigitizer;
+      descLen = sizeof(kTouchDescriptorDigitizer);
+    } else if (nabuTouchRotate270()) {
+      desc = kTouchDescriptorRot270;
+      descLen = sizeof(kTouchDescriptorRot270);
+    } else {
+      desc = kTouchDescriptor;
+      descLen = sizeof(kTouchDescriptor);
+    }
     *out = IOBufferMemoryDescriptor::withBytes(desc, descLen, kIODirectionNone);
 #else
-    *out = IOBufferMemoryDescriptor::withBytes(kTouchDescriptor, sizeof(kTouchDescriptor), kIODirectionNone);
+    *out = IOBufferMemoryDescriptor::withBytes(kTouchDescriptorDigitizer, sizeof(kTouchDescriptorDigitizer), kIODirectionNone);
 #endif
     return *out ? kIOReturnSuccess : kIOReturnNoMemory;
   }
@@ -876,12 +1263,25 @@ public:
     if (PE_parse_boot_argn("nabu-touch-edge", &value, sizeof(value))) { edgeEnabled = value != 0; }
 #endif
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    // macOS 27.3 desktop pointer: Generic Desktop / Mouse (0x01/0x02) with Absolute X/Y.
-    setProperty("HIDDefaultBehavior", true);
-    setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x01), 32);
-    setProperty("PrimaryUsage", static_cast<unsigned long long>(0x02), 32);
-    setProperty("Built-In", true);
-    setProperty("DisplayIntegrated", true);
+    if (nabuTouchUseDigitizer()) {
+      // Native macOS 27.3 Direct Multi-Touch Digitizer (0x0D/0x04), matching sheng / Mac17,11.
+      setProperty("HIDDefaultBehavior", true);
+      setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
+      setProperty("PrimaryUsage", static_cast<unsigned long long>(0x04), 32);
+      setProperty("Built-In", true);
+      setProperty("DisplayIntegrated", true);
+      setProperty("DigitizerCollectionDispatch", true);
+      setProperty("AbsoluteAxisBoundsRemovalPercentage", 0ull, 32);
+      TLOG("macOS touch mode=digitizer(0x0D/0x04) rot270=%d", nabuTouchRotate270() ? 1 : 0);
+    } else {
+      // Fallback (nabu-touch-mode=0): Generic Desktop / Mouse (0x01/0x02) + Keyboard.
+      setProperty("HIDDefaultBehavior", true);
+      setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x01), 32);
+      setProperty("PrimaryUsage", static_cast<unsigned long long>(0x02), 32);
+      setProperty("Built-In", true);
+      setProperty("DisplayIntegrated", true);
+      TLOG("macOS touch mode=mouse+gestures(0x01/0x02) rot270=%d", nabuTouchRotate270() ? 1 : 0);
+    }
     publishContainerID();
     readyDeadline = deadlineUs(15000000);
 #else
@@ -1100,13 +1500,6 @@ void touchThread(void *, wait_result_t)
         } else if (wdtPattern && ++wdtRun > 10) {
           TLOG("firmware reset pattern; downloading again");
           wdtRun = 0;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-          if (lastFingers) {
-            Frame released{};
-            hid->deliver(released);
-            lastFingers = 0;
-          }
-#endif
           if (!ntDownload(fw)) { TLOG("re-download failed; stopped"); return; }
         }
       }

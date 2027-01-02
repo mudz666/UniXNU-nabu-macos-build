@@ -137,10 +137,14 @@ struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
 /* GPU address windows inside the board's VA range (GpuPowerProbe gDeviceInfo: 0x20000000..0x80000000 of the 2 GiB aperture). Slot 0 is the
  * render server's (it held the whole 1.5 GiB alone before int-155 and used at most a few hundred MiB); slots 1 and 2 are for other Metal
  * processes. A kernel connection (the board's self-test) maps where it likes and is never scoped. */
-/* Slot 0 is the render server's 1 GiB (it reached 934 MiB in int-196); the rest of the aperture is shared by three more processes (PosterBoard for the
- * wallpaper, iconservicesagent for the icons, WidgetRenderer_Default for the widgets: int-196's screen pictures showed a black wallpaper and white widget
- * boxes, none of which had a native device), 170 MiB each (page aligned). int-198: iconservicesagent reached 128 MiB into its window and then lost its
- * Metal device; whether the window is the cause is what the [gpu windows] log row decides before these sizes change. */
+/* Tiered 32-bit SMMU client VA windows (total 0x20000000..0xFE000000 <= 4 GiB, all 2 MiB-aligned):
+ *   slot  0: WindowServer / render server     ( 896 MiB)
+ *   slot  1: com.apple.WebKit(.GPU)           ( 768 MiB) — retina LayerBacking tiles on heavy sites (Bing/etc.)
+ *   slot  2: Safari                           ( 128 MiB)
+ *   slot  3: iconservicesagen(t)              ( 160 MiB) — exceeded 128 MiB in int-198
+ *   slots 4..5: Electron/Chromium/GPU heavy   ( 256 MiB each: Helper, GPU, Electron, Chrome, Chromium, Code, DeepSeek)
+ *   slots 6..9: core desktop UI               (  96 MiB each: ControlCenter, SystemUIServer, System Settings, Finder, Dock)
+ *   slots 10..31: regular clients             (  32 MiB each) */
 #if XNU_TARGET_OS_OSX
 static constexpr char kRenderServer[]="WindowServer";
 #else
@@ -148,38 +152,38 @@ static constexpr char kRenderServer[]="backboardd";
 #endif
 enum : unsigned {NativeAdrenoMaxClients=32};
 static constexpr struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
-    {0x20000000ull,0x40000000ull}, /* slot  0: WindowServer / render server (1024 MiB) */
-    {0x60000000ull,0x05200000ull}, /* slot  1: 82 MiB (2 MiB-aligned) */
-    {0x65200000ull,0x05200000ull}, /* slot  2: 82 MiB */
-    {0x6A400000ull,0x05200000ull}, /* slot  3: 82 MiB */
-    {0x6F600000ull,0x05200000ull}, /* slot  4: 82 MiB */
-    {0x74800000ull,0x05200000ull}, /* slot  5: 82 MiB */
-    {0x79A00000ull,0x05200000ull}, /* slot  6: 82 MiB */
-    {0x7EC00000ull,0x05200000ull}, /* slot  7: 82 MiB */
-    {0x83E00000ull,0x05200000ull}, /* slot  8: 82 MiB */
-    {0x89000000ull,0x05200000ull}, /* slot  9: 82 MiB */
-    {0x8E200000ull,0x05200000ull}, /* slot 10: 82 MiB */
-    {0x93400000ull,0x05200000ull}, /* slot 11: 82 MiB */
-    {0x98600000ull,0x05200000ull}, /* slot 12: 82 MiB */
-    {0x9D800000ull,0x05200000ull}, /* slot 13: 82 MiB */
-    {0xA2A00000ull,0x05200000ull}, /* slot 14: 82 MiB */
-    {0xA7C00000ull,0x05200000ull}, /* slot 15: 82 MiB */
-    {0xACE00000ull,0x05200000ull}, /* slot 16: 82 MiB */
-    {0xB2000000ull,0x05200000ull}, /* slot 17: 82 MiB */
-    {0xB7200000ull,0x05200000ull}, /* slot 18: 82 MiB */
-    {0xBC400000ull,0x05200000ull}, /* slot 19: 82 MiB */
-    {0xC1600000ull,0x05200000ull}, /* slot 20: 82 MiB */
-    {0xC6800000ull,0x05200000ull}, /* slot 21: 82 MiB */
-    {0xCBA00000ull,0x05200000ull}, /* slot 22: 82 MiB */
-    {0xD0C00000ull,0x05200000ull}, /* slot 23: 82 MiB */
-    {0xD5E00000ull,0x05200000ull}, /* slot 24: 82 MiB */
-    {0xDB000000ull,0x05200000ull}, /* slot 25: 82 MiB */
-    {0xE0200000ull,0x05200000ull}, /* slot 26: 82 MiB */
-    {0xE5400000ull,0x05200000ull}, /* slot 27: 82 MiB */
-    {0xEA600000ull,0x05200000ull}, /* slot 28: 82 MiB */
-    {0xEF800000ull,0x05200000ull}, /* slot 29: 82 MiB */
-    {0xF4A00000ull,0x05200000ull}, /* slot 30: 82 MiB */
-    {0xF9C00000ull,0x05200000ull}, /* slot 31: 82 MiB (ends 0xFEE00000 <= 0x100000000) */
+    {0x20000000ull,0x38000000ull}, /* slot  0:  896 MiB (WindowServer) */
+    {0x58000000ull,0x30000000ull}, /* slot  1:  768 MiB (com.apple.WebKit) */
+    {0x88000000ull,0x08000000ull}, /* slot  2:  128 MiB (Safari) */
+    {0x90000000ull,0x0A000000ull}, /* slot  3:  160 MiB (iconservicesagen) */
+    {0x9A000000ull,0x10000000ull}, /* slot  4:  256 MiB (Electron/Chromium/GPU heavy #1) */
+    {0xAA000000ull,0x10000000ull}, /* slot  5:  256 MiB (Electron/Chromium/GPU heavy #2) */
+    {0xBA000000ull,0x06000000ull}, /* slot  6:   96 MiB (core desktop UI #1) */
+    {0xC0000000ull,0x06000000ull}, /* slot  7:   96 MiB (core desktop UI #2) */
+    {0xC6000000ull,0x06000000ull}, /* slot  8:   96 MiB (core desktop UI #3) */
+    {0xCC000000ull,0x06000000ull}, /* slot  9:   96 MiB (core desktop UI #4) */
+    {0xD2000000ull,0x02000000ull}, /* slot 10:   32 MiB */
+    {0xD4000000ull,0x02000000ull}, /* slot 11:   32 MiB */
+    {0xD6000000ull,0x02000000ull}, /* slot 12:   32 MiB */
+    {0xD8000000ull,0x02000000ull}, /* slot 13:   32 MiB */
+    {0xDA000000ull,0x02000000ull}, /* slot 14:   32 MiB */
+    {0xDC000000ull,0x02000000ull}, /* slot 15:   32 MiB */
+    {0xDE000000ull,0x02000000ull}, /* slot 16:   32 MiB */
+    {0xE0000000ull,0x02000000ull}, /* slot 17:   32 MiB */
+    {0xE2000000ull,0x02000000ull}, /* slot 18:   32 MiB */
+    {0xE4000000ull,0x02000000ull}, /* slot 19:   32 MiB */
+    {0xE6000000ull,0x02000000ull}, /* slot 20:   32 MiB */
+    {0xE8000000ull,0x02000000ull}, /* slot 21:   32 MiB */
+    {0xEA000000ull,0x02000000ull}, /* slot 22:   32 MiB */
+    {0xEC000000ull,0x02000000ull}, /* slot 23:   32 MiB */
+    {0xEE000000ull,0x02000000ull}, /* slot 24:   32 MiB */
+    {0xF0000000ull,0x02000000ull}, /* slot 25:   32 MiB */
+    {0xF2000000ull,0x02000000ull}, /* slot 26:   32 MiB */
+    {0xF4000000ull,0x02000000ull}, /* slot 27:   32 MiB */
+    {0xF6000000ull,0x02000000ull}, /* slot 28:   32 MiB */
+    {0xF8000000ull,0x02000000ull}, /* slot 29:   32 MiB */
+    {0xFA000000ull,0x02000000ull}, /* slot 30:   32 MiB */
+    {0xFC000000ull,0x02000000ull}, /* slot 31:   32 MiB (ends 0xFE000000 <= 0x100000000) */
 };
 static_assert(unsigned(NativeAdrenoMaxClients) * unsigned(NativeAdrenoAbiMaxQueues) <= 256,
               "Client queue ranges must fit within NativeAdrenoScheduler's 256-queue table");
@@ -635,6 +639,16 @@ static NativeAdrenoClientRecord *clientRecord(const char *name)
     }
     return nullptr;
 }
+static bool containsTag(const char *s, const char *needle)
+{
+    if (!s || !needle || !*needle) return false;
+    for (; *s; ++s) {
+        const char *a = s, *b = needle;
+        while (*b && *a == *b) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
 IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned connection_limit)
 {
     proc_selfname(name_,sizeof name_);
@@ -652,12 +666,29 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned connection_limit)
         }
     }
     const bool capped=!kernel && connection_limit && active>=connection_limit;
-    /* The render server takes slot 0 (the large window) when free; every other process, or a second render-server connection, the next free one. */
+    /* Slot 0: render server (896 MiB).
+     * Slots 1..3: reserved large windows (WebKit 768 MiB, Safari 128 MiB, iconservicesagen 160 MiB).
+     * Slots 4..5: Electron/Chromium/GPU heavy apps (256 MiB each).
+     * Slots 6..9: core desktop UI (96 MiB each: ControlCenter, SystemUIServer, System Settings, Finder, Dock).
+     * Slots 10..31: regular clients (32 MiB each), falling back to free reserved slots only when full. */
     unsigned slot=NativeAdrenoMaxClients;
     if(kernel)slot=g.kernel_client?NativeAdrenoMaxClients:0;
     else {
         if(!strncmp(name_,kRenderServer,sizeof name_) && !g.slots[0])slot=0;
-        for(unsigned i=1;slot==NativeAdrenoMaxClients && i<NativeAdrenoMaxClients;++i)if(!g.slots[i])slot=i;
+        else if(!strncmp(name_,"com.apple.WebKit",16) && !g.slots[1])slot=1;
+        else if(!strncmp(name_,"Safari",6) && !g.slots[2])slot=2;
+        else if(!strncmp(name_,"iconservicesagen",16) && !g.slots[3])slot=3;
+        else if(containsTag(name_,"Helper") || containsTag(name_,"GPU") || containsTag(name_,"Electron") ||
+                containsTag(name_,"Chrome") || containsTag(name_,"Chromium") || containsTag(name_,"Code") ||
+                containsTag(name_,"DeepSeek")) {
+            for(unsigned i=4;slot==NativeAdrenoMaxClients && i<=5;++i)if(!g.slots[i])slot=i;
+        }
+        else if(!strncmp(name_,"ControlCenter",13) || !strncmp(name_,"SystemUIServer",14) ||
+                !strncmp(name_,"System Settings",15) || !strncmp(name_,"Finder",6) || !strncmp(name_,"Dock",4)) {
+            for(unsigned i=6;slot==NativeAdrenoMaxClients && i<=9;++i)if(!g.slots[i])slot=i;
+        }
+        for(unsigned i=10;slot==NativeAdrenoMaxClients && i<NativeAdrenoMaxClients;++i)if(!g.slots[i])slot=i;
+        for(unsigned i=1;slot==NativeAdrenoMaxClients && i<=9;++i)if(!g.slots[i])slot=i;
     }
     const IOReturn opened=g.failed?kIOReturnNotReady:capped?kIOReturnBusy:
         slot<NativeAdrenoMaxClients?core->open(NativeAdrenoAbiVersion,g.vm,g.submit,g.ring,g.input_bits,g.output_bits):kIOReturnNoSpace;
@@ -2257,6 +2288,73 @@ extern "C" IOReturn native_adreno_surface_profile_capture(IOMemoryDescriptor *me
     return kIOReturnSuccess;
 }
 
+extern "C" IOReturn nabu_gpu_rotate_blit_locked(
+    NativeAdrenoVm *vm, NativeAdrenoRing *ring, NativeAdrenoSubmit *submit,
+    IOLock *lock, uint32_t *completionEvent, uint32_t output_bits,
+    IOReturn (*pollLocked)(uint32_t fence),
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride, uint64_t *outBlitUs) __attribute__((weak_import));
+
+extern "C" IOReturn nabu_gpu_rotate_blit_async_locked(
+    NativeAdrenoVm *vm, NativeAdrenoRing *ring, NativeAdrenoSubmit *submit,
+    IOLock *lock, uint32_t *completionEvent, uint32_t output_bits,
+    IOReturn (*pollLocked)(uint32_t fence),
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride,
+    void (*callback)(void *ctx, IOReturn status, int dstBufIdx, uint64_t blitUs),
+    void *callbackCtx) __attribute__((weak_import));
+
+extern "C" IOReturn native_adreno_rotate_blit(
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride, uint64_t *outBlitUs)
+{
+    if (outBlitUs) {
+        *outBlitUs = 0;
+    }
+    if (!&nabu_gpu_rotate_blit_locked) {
+        return kIOReturnUnsupported;
+    }
+    if (!g.published || g.failed || !g.lock || !g.vm || !g.ring || !g.submit) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(g.lock);
+    if (g.failed || g.vm->poisoned() || g.submit->poisoned() || g.ring->poisoned()) {
+        IOLockUnlock(g.lock);
+        return kIOReturnIOError;
+    }
+    const IOReturn status = nabu_gpu_rotate_blit_locked(
+        g.vm, g.ring, g.submit, g.lock, &g.completionEvent, g.output_bits,
+        pollSurfaceProducerLocked,
+        srcMem, srcStride, srcW, srcH, dstBufIdx, dstStride, outBlitUs);
+    IOLockUnlock(g.lock);
+    return status;
+}
+
+extern "C" IOReturn native_adreno_rotate_blit_async(
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride,
+    void (*callback)(void *ctx, IOReturn status, int dstBufIdx, uint64_t blitUs),
+    void *callbackCtx)
+{
+    if (!&nabu_gpu_rotate_blit_async_locked) {
+        return kIOReturnUnsupported;
+    }
+    if (!g.published || g.failed || !g.lock || !g.vm || !g.ring || !g.submit) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(g.lock);
+    if (g.failed || g.vm->poisoned() || g.submit->poisoned() || g.ring->poisoned()) {
+        IOLockUnlock(g.lock);
+        return kIOReturnIOError;
+    }
+    const IOReturn status = nabu_gpu_rotate_blit_async_locked(
+        g.vm, g.ring, g.submit, g.lock, &g.completionEvent, g.output_bits,
+        pollSurfaceProducerLocked,
+        srcMem, srcStride, srcW, srcH, dstBufIdx, dstStride, callback, callbackCtx);
+    IOLockUnlock(g.lock);
+    return status;
+}
+
 extern "C" IOReturn native_adreno_wait_surface_producer(uint32_t timeout_us,
     uint32_t *captured_fence)
 {
@@ -2283,10 +2381,30 @@ extern "C" IOReturn native_adreno_wait_surface_producer(uint32_t timeout_us,
             IOLockUnlock(g.lock);
             return status;
         }
-        const int awakened=IOLockSleepDeadline(g.lock,&g.completionEvent,deadline,THREAD_ABORTSAFE);
+        const uint64_t nowAbs=mach_absolute_time();
+        if(nowAbs>=deadline) {
+            IOLockUnlock(g.lock);
+            return kIOReturnTimeout;
+        }
+        // Sleep in short 500 us slices (clamped to deadline) so polled-IRQ fallback
+        // observes fence completion promptly instead of stalling for the full deadline.
+        uint64_t slice=0;
+        clock_interval_to_deadline(500u,kMicrosecondScale,&slice);
+        if(slice>deadline) {
+            slice=deadline;
+        }
+        const int awakened=IOLockSleepDeadline(g.lock,&g.completionEvent,slice,THREAD_ABORTSAFE);
+        if(awakened==THREAD_TIMED_OUT) {
+            if(mach_absolute_time()>=deadline) {
+                const IOReturn finalStatus=pollSurfaceProducerLocked(fence);
+                IOLockUnlock(g.lock);
+                return finalStatus;
+            }
+            continue;
+        }
         if(awakened!=THREAD_AWAKENED) {
             IOLockUnlock(g.lock);
-            return awakened==THREAD_TIMED_OUT?kIOReturnTimeout:kIOReturnAborted;
+            return kIOReturnAborted;
         }
     }
 }

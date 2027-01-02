@@ -1,0 +1,185 @@
+Decouple dyld_shared_cache __TEXT mappings via shared_region_pager (zero-SIGBUS SW-PAC)
+
+When EL1 SW-PAC/ECV patch-on-first-trap (nabu-pac-patch=1) patches dyld_shared_cache
+__TEXT instructions in-place, patching pages belonging to the APFS SSV vnode's UBC
+vm_object causes APFS integrity verification (apfs_pagein_with_verification) to fail
+with SHA-256 mismatch -> UPL_ABORT_ERROR -> KERN_MEMORY_ERROR -> SIGBUS (138) whenever
+a cold sibling 4 KiB page sharing a 16 KiB/64 KiB APFS verification block is paged in.
+
+Route non-slid executable (VM_PROT_EXECUTE) dyld_shared_cache mappings in
+vm_shared_region_map_file_setup() through shared_region_pager_setup(file_object,
+sms_file_offset, NULL, 0) (passthrough copy-on-pagein). Each 4 KiB page is faulted
+and CS-validated from the pristine APFS vnode UBC object, copied into a decoupled
+vm_page owned by shared_region_pager's vm_object (with cache_sync_page), and mapped
+r-x into sr_map (globally shared across all processes via pmap_nest with zero
+per-process RAM duplication). APFS vnode UBC pages remain 100% unmodified.
+
+Also add defense-in-depth in revalidate_text_page() for shared region addresses when
+arm82_sw_pac_patch_active is set.
+
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -55,6 +55,7 @@
+ 
+ #include <mach/mach_vm.h>
+ #include <mach/machine.h>
++#include <mach/memory_object.h>
+ 
+ #include <vm/vm_map_internal.h>
+ #include <vm/vm_map_lock_internal.h>
+@@ -1830,20 +1831,78 @@
+ 						VM_INHERIT_DEFAULT);
+ 				}
+ 			} else {
++				memory_object_t text_pager = MEMORY_OBJECT_NULL;
++				ipc_port_t effective_port = map_port;
++				mach_vm_offset_t effective_offset = mappings[i].sms_file_offset;
+ 				object = VM_OBJECT_NULL; /* no anonymous memory here */
++
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++				extern uint32_t arm82_sw_pac_patch_enabled;
++				if (arm82_sw_pac_patch_enabled != 0 &&
++				    (mappings[i].sms_init_prot & VM_PROT_EXECUTE) &&
++				    !(mappings[i].sms_max_prot & VM_PROT_SLIDE)) {
++					text_pager = shared_region_pager_setup(
++						file_object,
++						mappings[i].sms_file_offset,
++						NULL,
++						0);
++					if (text_pager != MEMORY_OBJECT_NULL) {
++						/*
++						 * Pin the backing vnode via memory_object_map() -> vnode_pager_map()
++						 * -> ubc_map() so the vnode recycler cannot reclaim file_object's
++						 * vnode and NULL out file_object->pager (VM_OBJECT_DESTROY_RECLAIM).
++						 * Teardown is automatic when vm_object_deallocate(file_object)
++						 * drops ref_count 2 -> 1 and calls memory_object_last_unmap().
++						 */
++						vm_object_lock(file_object);
++						memory_object_t file_pager = file_object->pager;
++						if (file_object->named && file_pager != MEMORY_OBJECT_NULL) {
++							assert(file_object->pager_ready);
++							vm_object_mapping_wait(file_object, THREAD_UNINT);
++							file_pager = file_object->pager;
++							if (file_object->named && file_pager != MEMORY_OBJECT_NULL) {
++								vm_object_mapping_begin(file_object);
++								vm_object_unlock(file_object);
++								kern_return_t map_kr = memory_object_map(
++									file_pager,
++									mappings[i].sms_init_prot & (VM_PROT_READ | VM_PROT_EXECUTE));
++								assert(map_kr == KERN_SUCCESS);
++								vm_object_lock(file_object);
++								vm_object_mapping_end(file_object);
++							}
++						}
++						vm_object_unlock(file_object);
++#if CONFIG_SECLUDED_MEMORY
++						if (primary_system_shared_region == NULL ||
++						    primary_system_shared_region == shared_region ||
++						    shared_region->sr_driverkit) {
++							memory_object_mark_eligible_for_secluded(
++								text_pager->mo_control, FALSE);
++						}
++#endif /* CONFIG_SECLUDED_MEMORY */
++						effective_port = (ipc_port_t)(uintptr_t)text_pager;
++						effective_offset = 0;
++					}
++				}
++#endif /* HAS_SOFT_PAC */
++
+ 				kr = mach_vm_map_kernel(
+ 					sr_map,
+ 					vm_sanitize_wrap_addr_ref(&target_address),
+ 					vm_map_round_page(
+ 						mappings[i].sms_size, VM_MAP_PAGE_MASK(sr_map)),
+ 					0,
+ 					vmk_flags,
+-					map_port,
+-					mappings[i].sms_file_offset,
++					effective_port,
++					effective_offset,
+ 					TRUE,
+ 					mappings[i].sms_init_prot & VM_PROT_ALL,
+ 					mappings[i].sms_max_prot & VM_PROT_ALL,
+ 					VM_INHERIT_DEFAULT);
++				if (text_pager != MEMORY_OBJECT_NULL) {
++					memory_object_deallocate(text_pager);
++					text_pager = MEMORY_OBJECT_NULL;
++				}
+ 			}
+ 
+ 			if (kr == KERN_SUCCESS) {
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -762,8 +762,13 @@
+ 	assert(src_top_object != VM_OBJECT_NULL);
+ 	vm_object_reference(src_top_object); /* keep the source object alive */
+ 
+-	slide_start_address = pager->srp_slide_info->si_slid_address;
+-	slide_info_page_size = pager->srp_slide_info->si_slide_info_entry->version == 1 ? PAGE_SIZE_FOR_SR_SLIDE : pager->srp_slide_info->si_slide_info_entry->page_size;
++	if (pager->srp_slide_info != NULL) {
++		slide_start_address = pager->srp_slide_info->si_slid_address;
++		slide_info_page_size = pager->srp_slide_info->si_slide_info_entry->version == 1 ? PAGE_SIZE_FOR_SR_SLIDE : pager->srp_slide_info->si_slide_info_entry->page_size;
++	} else {
++		slide_start_address = 0;
++		slide_info_page_size = PAGE_SIZE;
++	}
+ 
+ 	fault_info.lo_offset += pager->srp_backing_offset;
+ 	fault_info.hi_offset += pager->srp_backing_offset;
+@@ -957,9 +962,16 @@
+ 
+ 			offset_in_backing_object = (chunk_offset +
+ 			    pager->srp_backing_offset);
+-			if ((offset_in_backing_object < pager->srp_slide_info->si_start) ||
++			if (pager->srp_slide_info == NULL ||
++			    (offset_in_backing_object < pager->srp_slide_info->si_start) ||
+ 			    (offset_in_backing_object >= pager->srp_slide_info->si_end)) {
+-				/* chunk is outside of sliding range: done */
++#if __arm64__
++				if (pager->srp_slide_info == NULL) {
++					extern void cache_sync_page(ppnum_t pp);
++					cache_sync_page(dst_pnum);
++				}
++#endif /* __arm64__ */
++				/* chunk is outside of sliding range (or decoupled __TEXT): done */
+ 				shared_region_pager_copied++;
+ 				continue;
+ 			}
+@@ -1443,7 +1455,7 @@
+ 	 * If we're getting slide_info from the shared_region,
+ 	 * take a reference, so it can't disappear from under us.
+ 	 */
+-	if (slide_info->si_shared_region) {
++	if (slide_info != NULL && slide_info->si_shared_region) {
+ 		assert(slide_info->si_ptrauth);
+ 		vm_shared_region_reference(slide_info->si_shared_region);
+ 	}
+@@ -1549,8 +1561,8 @@
+ 		}
+ 		si = pager->srp_slide_info;
+ 
+-		/* If there's no AUTH section then it can't match (slide_info is always !NULL) */
+-		if (!si->si_ptrauth) {
++		/* If there's no slide_info or no AUTH section then it can't match */
++		if (si == NULL || !si->si_ptrauth) {
+ 			continue;
+ 		}
+ 		if (pager->srp_jop_key != jop_key) {
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -9838,6 +9838,15 @@
+ 	vm_prot_t              prot;
+ 	VM_MAP_LOCK_CTX_DECLARE(ctx);
+ 
++#if defined(HAS_SOFT_PAC) && HAS_SOFT_PAC
++	extern uint32_t arm82_sw_pac_patch_active;
++	if (arm82_sw_pac_patch_active != 0 &&
++	    code_addr >= SHARED_REGION_BASE_ARM64 &&
++	    code_addr < SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64) {
++		return KERN_SUCCESS;
++	}
++#endif /* HAS_SOFT_PAC */
++
+ 	map = task->map;
+ 	if (task->map == NULL) {
+ 		return KERN_SUCCESS;

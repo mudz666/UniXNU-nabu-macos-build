@@ -836,6 +836,113 @@ def patch_sm8150_ufs(src_dir):
         '            static_cast<unsigned> (native_ufs_dpu_state), static_cast<unsigned> (native_ufs_dpu_check[3]));',
         'NativeUfs.cpp DPU SMMU breadcrumb',
     )
+    # Also ensure SM8150 CBA2R VA64 bit is enabled on the existing bank before dpuEnable(),
+    # and add dynamic SMR/bank allocation (SID 0x800, mask 0x420 covering 0x800/0x820/0xc00/0xc20)
+    # if firmware ever left SID 0x800 unbound or in bypass.
+    cpp = replace_exact(
+        cpp,
+        '    unsigned valid = 0;\n'
+        '    for (unsigned k = 0; k < 2; ++k) native_ufs_dpu_smmu[4 + 9 * k] = 0xffffffffU;\n'
+        '    for (unsigned i = 0; i < groups; ++i) {\n'
+        '      const uint32_t smr = read32 (s, 0x800 + 4 * i);\n'
+        '      if (!(smr & 0x80000000U)) continue;\n'
+        '      ++valid;\n'
+        '      const uint32_t mask = (smr >> 16) & 0x7fff;\n'
+        '      for (unsigned k = 0; k < 2; ++k) {\n'
+        '        volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];\n'
+        '        if (r[0] != 0xffffffffU || ((smr ^ (k == 0 ? 0x800U : 0xc00U)) & 0x7fff & ~mask)) continue;\n'
+        '        const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;\n',
+        '    unsigned valid = 0;\n'
+        '    uint64_t usedBanks[2] = { 0, 0 };\n'
+        '    const uint32_t ufsBank = report[0] >> 16;\n'
+        '    if (ufsBank < 128U) usedBanks[ufsBank / 64U] |= 1ULL << (ufsBank % 64U);\n'
+        '    if (banks > 0 && (banks - 1U) < 128U) usedBanks[(banks - 1U) / 64U] |= 1ULL << ((banks - 1U) % 64U);\n'
+        '    uint32_t freeSmrSlot = 0xffffffffU;\n'
+        '    for (unsigned k = 0; k < 2; ++k) native_ufs_dpu_smmu[4 + 9 * k] = 0xffffffffU;\n'
+        '    for (unsigned i = 0; i < groups; ++i) {\n'
+        '      const uint32_t smr = read32 (s, 0x800 + 4 * i);\n'
+        '      if (!(smr & 0x80000000U)) {\n'
+        '        if (freeSmrSlot == 0xffffffffU) freeSmrSlot = i;\n'
+        '        continue;\n'
+        '      }\n'
+        '      ++valid;\n'
+        '      const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;\n'
+        '      if (((s2cr >> 16) & 3) == 0 && bank < 128U) usedBanks[bank / 64U] |= 1ULL << (bank % 64U);\n'
+        '      const uint32_t mask = (smr >> 16) & 0x7fff;\n'
+        '      for (unsigned k = 0; k < 2; ++k) {\n'
+        '        volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];\n'
+        '        if (r[0] != 0xffffffffU || ((smr ^ (k == 0 ? 0x800U : 0xc00U)) & 0x7fff & ~mask)) continue;\n',
+        'NativeUfs.cpp SM8150 usedBanks/freeSmrSlot scan',
+    )
+    cpp = replace_exact(
+        cpp,
+        '    const uint32_t found = native_ufs_dpu_smmu[4], smrSlot = found & 0xffffU, bank = found >> 16;\n'
+        '    if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&\n'
+        '        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {\n'
+        '      dpuEnable (s, s + (pages + bank) * 4096, bank, smrSlot, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[9]);\n'
+        '    } else if (scanout) {\n'
+        '      native_ufs_dpu_state = 0xdead0001U;\n'
+        '    }',
+        '    const uint32_t found = native_ufs_dpu_smmu[4], smrSlot = found & 0xffffU, bank = found >> 16;\n'
+        '    if (scanout && found != 0xffffffffU && bank < banks && bank != ufsBank &&\n'
+        '        ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&\n'
+        '        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {\n'
+        '      if (!(read32 (s, 0x1800 + 4 * bank) & 1U)) write32 (s, 0x1800 + 4 * bank, 1U);\n'
+        '      dpuEnable (s, s + (pages + bank) * 4096, bank, smrSlot, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[9]);\n'
+        '    } else if (scanout && (found == 0xffffffffU || ((native_ufs_dpu_smmu[6] >> 16) & 3) == 1) &&\n'
+        '               (pages + banks) * 4096 <= 0x100000) {\n'
+        '      const uint32_t targetSmr = (found != 0xffffffffU) ? smrSlot : freeSmrSlot;\n'
+        '      uint32_t targetBank = 0xffffffffU;\n'
+        '      for (uint32_t b = (banks > 1U ? banks - 1U : 0U); b-- > 1U; ) {\n'
+        '        if ((usedBanks[b / 64U] >> (b % 64U)) & 1ULL) continue;\n'
+        '        const uintptr_t cb = s + (pages + b) * 4096;\n'
+        '        if (read32 (cb, 0x0) == 0U && read32 (s, 0x1000 + 4 * b) == 0U && read32 (s, 0x1800 + 4 * b) == 0U) {\n'
+        '          targetBank = b;\n'
+        '          break;\n'
+        '        }\n'
+        '      }\n'
+        '      if (targetSmr < groups && targetBank > 0U && targetBank < banks) {\n'
+        '        const uint32_t oldSmr = read32 (s, 0x800 + 4 * targetSmr);\n'
+        '        const uint32_t oldS2cr = read32 (s, 0xc00 + 4 * targetSmr);\n'
+        '        const uint32_t newSmr = 0x80000000U | (0x420U << 16) | 0x800U;\n'
+        '        const uintptr_t cb = s + (pages + targetBank) * 4096;\n'
+        '        write32 (cb, 0x0, 0U);\n'
+        '        write32 (s, 0x1800 + 4 * targetBank, 1U);\n'
+        '        write32 (s, 0x1000 + 4 * targetBank, kNabuCbar);\n'
+        '        __asm__ volatile ("dsb sy" ::: "memory");\n'
+        '        dpuEnable (s, cb, targetBank, targetSmr, newSmr, 0U);\n'
+        '        if (native_ufs_dpu_state >> 31) {\n'
+        '          write32 (s, 0xc00 + 4 * targetSmr, targetBank);\n'
+        '          write32 (s, 0x800 + 4 * targetSmr, newSmr);\n'
+        '          __asm__ volatile ("dsb sy; isb" ::: "memory");\n'
+        '          uint32_t fsr = 0;\n'
+        '          for (unsigned us = 0; us < 50000; us += 500) {\n'
+        '            fsr = read32 (cb, 0x58);\n'
+        '            if (fsr & kDpuFaults) break;\n'
+        '            nabuBusyWaitUs (500);\n'
+        '          }\n'
+        '          if (fsr & kDpuFaults) {\n'
+        '            write32 (s, 0x800 + 4 * targetSmr, oldSmr);\n'
+        '            write32 (s, 0xc00 + 4 * targetSmr, oldS2cr);\n'
+        '            write32 (cb, 0x0, 0U);\n'
+        '            if (fsr & (1U << 30)) write32 (cb, 0x8, 1U);\n'
+        '            write32 (cb, 0x58, fsr);\n'
+        '            dpuTlbFlush (cb);\n'
+        '            gDpuTables = nullptr;\n'
+        '            gDpuCb = 0;\n'
+        '            native_ufs_dpu_state = 0x5ead0006U;\n'
+        '          }\n'
+        '          printf ("NabuDpu: SMMU alloc smrSlot=%u bank=%u smr=0x%08x mask=0x0420 state=0x%08x fsr=0x%08x\\n",\n'
+        '                  targetSmr, targetBank, newSmr, native_ufs_dpu_state, fsr);\n'
+        '        }\n'
+        '      } else {\n'
+        '        native_ufs_dpu_state = 0x5ead0001U;\n'
+        '      }\n'
+        '    } else if (scanout) {\n'
+        '      native_ufs_dpu_state = 0xdead0001U;\n'
+        '    }',
+        'NativeUfs.cpp SM8150 dynamic SMR/bank fallback',
+    )
     # SM8150 display CB2 only. Share the register image across initial bind and rearm.
     anchor = 'static bool dpuTlbSync (uintptr_t cb)'
     cpp = replace_exact(cpp, anchor, """static constexpr uint32_t kNabuCbar = 0x0001f300U;
@@ -851,8 +958,8 @@ static bool nabuDpuEnabled (uint32_t value)
     cpp = replace_exact(cpp, '  write32 (cb, 0x7f0, 0);   // TLBSYNC',
                         '  __asm__ volatile ("dsb sy" ::: "memory");\n'
                         '  write32 (cb, 0x7f0, ~0U);   // TLBSYNC', 'CB2 sync')
-    cpp = replace_exact(cpp, 'scanout && found != 0xffffffffU && bank < banks',
-                        'scanout && bank == 2U && bank < banks && native_ufs_dpu_smmu[8] == 1U',
+    cpp = replace_exact(cpp, 'scanout && found != 0xffffffffU && bank < banks && bank != ufsBank',
+                        'scanout && bank == 2U && bank < banks && bank != ufsBank && native_ufs_dpu_smmu[8] == 1U',
                         'CB2 VA64 only')
     cpp = replace_exact(cpp, '0x1000 + gDpuBank * 4, 1U << 16);',
                         '0x1000 + gDpuBank * 4, kNabuCbar);', 'CB2 resume CBAR')
