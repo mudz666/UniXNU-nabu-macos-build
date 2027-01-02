@@ -283,12 +283,13 @@ diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
 index c90e6ad..ab7ab32 100644
 --- a/pexpert/arm/pe_init.c
 +++ b/pexpert/arm/pe_init.c
-@@ -561,6 +561,18 @@ PE_create_console(void)
+@@ -561,6 +561,19 @@ PE_create_console(void)
  	 */
  	check_for_panic_log();
  
-+	uint32_t usb_console = 0;
-+	if (PE_parse_boot_argn("nabu-usb-cdc-log", &usb_console, sizeof(usb_console)) && usb_console == 1) {
++	uint32_t usb_console = 0, ufs_console = 0;
++	if ((PE_parse_boot_argn("nabu-usb-cdc-log", &usb_console, sizeof(usb_console)) && usb_console == 1) ||
++	    (PE_parse_boot_argn("nabu-ufs-log", &ufs_console, sizeof(ufs_console)) && ufs_console == 1)) {
 +		extern void nabu_usb_console_enable(void);
 +		nabu_usb_console_enable();
 +	}

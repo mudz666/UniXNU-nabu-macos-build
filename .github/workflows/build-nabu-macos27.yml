@@ -491,7 +491,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           data = Path("out/nabu/macos-27.3-26C5035r/nabu_macos_4k/kernel/kernel.macho").read_bytes()
-          for token in (b"NABU USB CDCLOG", b"nabu-usb-cdc-log", b"conflicting USB roles", b"nabu-desktop:", b"nabu-heartbeat:"):
+          for token in (b"NABU USB CDCLOG", b"nabu-usb-cdc-log", b"conflicting USB roles", b"nabu-desktop:", b"nabu-heartbeat:", b"nabu-ufs-log: recording console snapshots"):
               if token not in data:
                   raise SystemExit("Missing USB or A640 diagnostic marker")
           PY

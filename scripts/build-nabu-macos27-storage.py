@@ -6,8 +6,8 @@ and VerifiedRoot (974f043d), applying clean SM8150 board adaptations:
   - Compatible: qcom,sm8150-ufshc / qcom,ufshc
   - GCC UFS offsets: SM8150 (gcc-sm8150.c; no separate memphy GDSC at 0x9e000)
   - SMMUv2: apps_smmu@0x15000000 size 0x100000, stream ID 0x300, firmware bypass reuse
-  - GPT target partition: "macos" (leaves Googlebook OS "userdata" untouched)
-  - Read-only during bring-up (storeMode() = 0, logMode() = 0)
+  - GPT target partition is nabu_system. Android userdata is excluded.
+  - Optional Data persistence and bounded nabu-ufs-log snapshots. Generic logMode stays off.
   - Deferred metaclass registration with pure-assembly fallback when llvm-objcopy is absent.
 """
 import argparse
@@ -705,6 +705,21 @@ def patch_sm8150_ufs(src_dir):
         '    if (false) IOLog ("%u %x %x",',
         'NativeUfs.cpp macos manifest log',
     )
+    # Keep the upstream export window closed. The nabu writer claims only its
+    # two slots, after the writable Data store has proved its own boundaries.
+    headers = Path(__file__).resolve().parents[1] / 'ufs'
+    identity = hashlib.sha256(cpp.encode())
+    for name in ('NabuLogCore.h', 'NabuLogFormat.h', 'NabuLogMac27.h'):
+        data = (headers / name).read_bytes()
+        identity.update(data)
+        (src_dir / name).write_bytes(data)
+    marker = 'extern "C" unsigned native_ufs_store_mode (void)'
+    cpp = replace_exact(cpp, marker,
+        'static constexpr unsigned char NABU_WRITER_ID[32] = {' +
+        ','.join(map(str, identity.digest())) + '};\n#include "NabuLogMac27.h"\n' + marker,
+        'macOS diagnostic writer')
+    marker = '        gStoreRegionBlocks = blocks;'
+    cpp = replace_exact(cpp, marker, marker + '\n        nabu_persist::start();', 'Data store ready')
     cpp_path.write_text(cpp, encoding='utf-8')
 
 
