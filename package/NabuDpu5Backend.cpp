@@ -10,6 +10,7 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
+#include <string.h>
 
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
@@ -59,20 +60,20 @@ constexpr uint32_t kGopStride = 6400u;
 constexpr uint32_t kDpuFaultMask = 0xc00001feu;
 
 struct Dpu5State {
-    IOMemoryMap *mdssMap = nullptr;
-    volatile uint32_t *mdss = nullptr;
-    NativeDpuBackendOps ops = {};
-    bool registered = false;
-    bool haveSubmitFrame = false;
-    bool loggedFirstFlip = false;
-    bool loggedFirstLatch = false;
-    bool loggedFault = false;
-    uint32_t submitFrame[2] = {};
-    uint32_t lastIova = kGopPhysical;
-    uint32_t lastStride = kGopStride;
+    IOMemoryMap *mdssMap;
+    volatile uint32_t *mdss;
+    bool registered;
+    bool haveSubmitFrame;
+    bool loggedFirstFlip;
+    bool loggedFirstLatch;
+    bool loggedFault;
+    uint32_t submitFrame[2];
+    uint32_t lastIova;
+    uint32_t lastStride;
 };
 
-Dpu5State gState;
+static Dpu5State gState;
+static NativeDpuBackendOps gOps;
 
 inline uint32_t rd32(const Dpu5State *s, uint32_t off) {
     return s->mdss[off >> 2];
@@ -253,7 +254,7 @@ bool dpu5PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     if (!s || !s->mdss) return false;
     if ((rd32(s, kCtl0 + kCtlFlush) & 3u) != 0u) return false;
 
-    uint32_t cur[2] = {};
+    uint32_t cur[2] = {0u, 0u};
     if (s->haveSubmitFrame) {
         if (!readStableFrameCounters(s, cur)) return false;
         for (unsigned i = 0; i < 2u; ++i) {
@@ -328,22 +329,23 @@ extern "C" void nabu_dpu5_backend_init(void) {
         return;
     }
 
-    NativeDpuBackendOps ops = {};
-    ops.abiVersion = native_dpu::kBackendAbiVersionV2;
-    ops.structSize = sizeof(NativeDpuBackendOps);
-    ops.capabilities = native_dpu::kCapFastFlip;
-    ops.name = "NabuDpu5";
-    ops.context = &gState;
-    ops.start = dpu5Start;
-    ops.stop = dpu5Stop;
-    ops.canScanout = dpu5CanScanout;
-    ops.present = dpu5Present;
-    ops.blank = dpu5Blank;
-    ops.pollLatched = dpu5PollLatched;
-    ops.frameCounter = dpu5FrameCounter;
-    gState.ops = ops;
+    gState.lastIova = kGopPhysical;
+    gState.lastStride = kGopStride;
+    memset(&gOps, 0, sizeof(gOps));
+    gOps.abiVersion = native_dpu::kBackendAbiVersionV2;
+    gOps.structSize = sizeof(NativeDpuBackendOps);
+    gOps.capabilities = native_dpu::kCapFastFlip;
+    gOps.name = "NabuDpu5";
+    gOps.context = &gState;
+    gOps.start = dpu5Start;
+    gOps.stop = dpu5Stop;
+    gOps.canScanout = dpu5CanScanout;
+    gOps.present = dpu5Present;
+    gOps.blank = dpu5Blank;
+    gOps.pollLatched = dpu5PollLatched;
+    gOps.frameCounter = dpu5FrameCounter;
 
-    if (native_dpu_register_backend(&gState.ops) == 0) {
+    if (native_dpu_register_backend(&gOps) == 0) {
         gState.registered = true;
         IOLog("NabuDpu5Backend: registered (smmu_state=0x%x mdss=0x%llx)\n",
               (unsigned)smmuState, (unsigned long long)kMdssBase);

@@ -299,6 +299,13 @@ def patch_sm8150_ufs(src_dir):
     # 4. NativeUfs.cpp -> SM8150 compatible, stream 0x300, SMMU 0x100000, no 0x9e000, read-only, bring-up log
     cpp_path = src_dir / 'NativeUfs.cpp'
     cpp = cpp_path.read_text(encoding='utf-8')
+    # Add forward declaration so early callers (e.g. dpuEnable()) see nabuBusyWaitUs before its definition.
+    cpp = replace_exact(
+        cpp,
+        '#include "WriteBooster.h"\n',
+        '#include "WriteBooster.h"\nstatic void nabuBusyWaitUs (uint32_t usec);\n',
+        'NativeUfs.cpp nabuBusyWaitUs forward declaration',
+    )
     # Add counter-bounded nabuBusyWaitUs() helper (matches proven UniXNU-nabu; avoids IODelay/IOSleep
     # timer-block hangs during early bsd_init before timer interrupts / powergate_latency are active).
     cpp = replace_exact(
@@ -824,9 +831,10 @@ def patch_sm8150_ufs(src_dir):
         '      native_ufs_dpu_state = 0xdead0001U;\n'
         '    }\n'
         '    printf ("NativeUfs: DPU SMMU found=%08x smr=%08x s2cr=%08x cbar=%08x cba2r=%08x sctlr=%08x state=%08x fsr=%08x\\n",\n'
-        '            found, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[6],\n'
-        '            native_ufs_dpu_smmu[7], native_ufs_dpu_smmu[8],\n'
-        '            native_ufs_dpu_smmu[9], native_ufs_dpu_state, native_ufs_dpu_check[3]);',
+        '            static_cast<unsigned> (found), static_cast<unsigned> (native_ufs_dpu_smmu[5]),\n'
+        '            static_cast<unsigned> (native_ufs_dpu_smmu[6]), static_cast<unsigned> (native_ufs_dpu_smmu[7]),\n'
+        '            static_cast<unsigned> (native_ufs_dpu_smmu[8]), static_cast<unsigned> (native_ufs_dpu_smmu[9]),\n'
+        '            static_cast<unsigned> (native_ufs_dpu_state), static_cast<unsigned> (native_ufs_dpu_check[3]));',
         'NativeUfs.cpp DPU SMMU breadcrumb',
     )
     # Keep the upstream export window closed. The nabu writer claims only its
