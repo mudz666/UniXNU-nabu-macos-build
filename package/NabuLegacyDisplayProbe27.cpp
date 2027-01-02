@@ -412,6 +412,9 @@ void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_fallbacks = native_legacy_gpu_fallbacks + 1;
 }
 
+extern "C" void nabu_a640_diag_snapshot(uint32_t *, uint32_t *, uint32_t *, uint32_t *,
+                                        uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+
 // Diagnostic boots only. Sample independently of the swap callback so an
 // idle desktop, a stopped display queue and a busy GPU lock are distinguishable.
 static void nabuDesktopHeartbeat(void *, wait_result_t) {
@@ -420,11 +423,14 @@ static void nabuDesktopHeartbeat(void *, wait_result_t) {
         NativeAdrenoSurfaceFenceInfo info;
         uint32_t submits, fence;
         nabuGopSnapshot(info, submits, fence);
-        printf("nabu-heartbeat: tick=%u swaps=%u validated=%u rejected=%u transfers=%u state=%u ws=%u ws_fence=%u issued=%u retired=%u epoch=%u\n",
+        uint32_t hw = 0, jobs = 0, oldest = 0, sched = 0, rptr = 0, wptr = 0, pollTicks = 0, irqFences = 0;
+        nabu_a640_diag_snapshot(&hw, &jobs, &oldest, &sched, &rptr, &wptr, &pollTicks, &irqFences);
+        printf("nabu-heartbeat: tick=%u swaps=%u validated=%u rejected=%u transfers=%u state=%u ws=%u ws_fence=%u issued=%u retired=%u epoch=%u hw=%u jobs=%u oldest=%u sched=%u rptr=%u wptr=%u poll=%u irqs=%u\n",
                tick, native_legacy_retirement_calls, native_legacy_swap_validation_calls,
                native_legacy_swap_rejected_count, native_legacy_transfer_calls,
                info.detail_state, submits, fence, info.global_submitted,
-               info.global_retired, info.recovery_epoch);
+               info.global_retired, info.recovery_epoch,
+               hw, jobs, oldest, sched, rptr, wptr, pollTicks, irqFences);
     }
     thread_terminate(current_thread());
 }

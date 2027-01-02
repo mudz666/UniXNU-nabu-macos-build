@@ -656,10 +656,11 @@ static IOMemoryDescriptor *importRange(uint64_t address,size_t bytes,IODirection
  * owned by importTask until the normal GPU-unmap/release path completes. */
 static uint64_t firmwareImportPhysical(IOMemoryDescriptor *memory,size_t bytes,unsigned bits,bool read_only)
 {
-    int scanout=0;
+    int scanout=0,fb_gpu=0;
     PE_parse_boot_argn("nabu-gpu-scanout",&scanout,sizeof(scanout));
+    PE_parse_boot_argn("fb-gpu",&fb_gpu,sizeof(fb_gpu));
     PE_Video video{};
-    if(scanout!=1 || read_only || PE_current_console(&video) || video.v_depth!=32 || video.v_rotate ||
+    if((scanout!=1 && fb_gpu!=1) || read_only || PE_current_console(&video) || video.v_depth!=32 || video.v_rotate ||
         !video.v_width || !video.v_height || video.v_width>16384 || video.v_height>16384 ||
         video.v_rowBytes>UINT64_MAX/video.v_height) {
         return 0;

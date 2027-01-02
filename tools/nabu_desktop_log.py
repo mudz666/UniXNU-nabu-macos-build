@@ -15,6 +15,13 @@ def summarize(lines):
                   swaps_after_ws_retirement=0, gop_completed=0, gop_fallback=0)
     previous = pending = observed = None
     last_tick = 0
+    has_diag = False
+    max_hw = 0
+    max_retired = 0
+    first_poll = None
+    last_diag = None
+    tail_stalled = False
+    prev_hb = None
     for line in lines:
         if 'NativeAdrenoA6xx: watchdog timeout' in line:
             counts['timeouts'] += 1
@@ -31,9 +38,21 @@ def summarize(lines):
                 raise ValueError('Repeated heartbeat sequence. Supply a single boot.')
             last_tick = sample['tick']
             counts['heartbeats'] += 1
+            if prev_hb is not None:
+                tail_stalled = (sample['swaps'] == prev_hb['swaps'] and
+                                sample['ws'] == prev_hb['ws'] and
+                                sample['issued'] == prev_hb['issued'])
+            prev_hb = sample
         counts['samples'] += 1
         counts['gop_completed'] = max(counts['gop_completed'], sample.get('done', 0))
         counts['gop_fallback'] = max(counts['gop_fallback'], sample.get('fallback', 0))
+        if {'hw', 'jobs', 'oldest', 'poll', 'irqs'} <= sample.keys():
+            has_diag = True
+            max_hw = max(max_hw, sample['hw'])
+            max_retired = max(max_retired, sample['retired'])
+            if first_poll is None:
+                first_poll = sample['poll']
+            last_diag = sample
         if sample['state'] == 1:
             counts['busy'] += 1
             continue
@@ -56,6 +75,30 @@ def summarize(lines):
             observed = sample['swaps']
             pending = None
         previous = sample
+    if has_diag and last_diag is not None:
+        issued = last_diag['issued']
+        hw = last_diag['hw']
+        retired = last_diag['retired']
+        if tail_stalled and issued > 0:
+            if hw < issued:
+                diagnosis = 'hw_stall'
+            elif retired < hw:
+                diagnosis = 'sw_retire_lag'
+            else:
+                diagnosis = 'userland_or_compositor_idle'
+        else:
+            diagnosis = 'none'
+        counts.update(
+            max_hw_fence=max_hw,
+            max_retired_fence=max_retired,
+            last_issued_fence=issued,
+            last_hw_fence=hw,
+            last_retired_fence=retired,
+            last_active_jobs=last_diag['jobs'],
+            last_oldest_job=last_diag['oldest'],
+            poll_ticks_delta=last_diag['poll'] - first_poll,
+            stall_diagnosis=diagnosis,
+        )
     return counts
 
 

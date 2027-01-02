@@ -131,6 +131,16 @@ spin(unsigned count)
 	}
 }
 
+static void
+delay_us(unsigned us)
+{
+#if defined(NABU_USB_HOST_TEST)
+	(void)us;
+#else
+	IODelay(us);
+#endif
+}
+
 /* ------------------------------------------------------------------------- */
 /* Static DMA pages                                                          */
 /* ------------------------------------------------------------------------- */
@@ -153,11 +163,13 @@ uint64_t g_bulk_pa;
 bool g_started;
 bool g_faulted;
 uint32_t g_resources[32];
+bool g_ep_active[32];
 uint32_t g_evt_cursor;
 
-/* EP0 block: 16 TRB slots at 0x000, 1 KiB staging at 0x100. */
+/* EP0 block: 16 TRB slots at 0x000, 1 KiB staging at 0x100, 8-byte SETUP buffer at 0x500. */
 constexpr uint32_t kEp0Stage = 0x100u;
 constexpr uint32_t kEp0StageBytes = 1024u;
+constexpr uint32_t kEp0SetupBuf = 0x500u;
 constexpr uint32_t kEp0MaxTrbs = 16u;
 
 /* Bulk block: one TRB at 0x000, 1 KiB payload staging at 0x100. */
@@ -202,6 +214,7 @@ unsigned g_ep0_status_dep;
 unsigned g_ep0_trbs;
 unsigned g_ep0_data_dep;
 unsigned g_ep0_armed;
+bool g_ep0_armed_logged;
 bool g_data_eps_programmed;
 unsigned g_configured;
 unsigned g_setups;
@@ -250,10 +263,12 @@ ep_cmd(unsigned dep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2,
 	}
 	if (status != 0) {
 		g_faulted = true;
-		log_cdc("NABU USB CDCLOG command-failed dep=%u cmd=%u status=%d\n",
-		    dep, cmd & 0xfu, status);
-	} else if ((cmd & 0xfu) == kDepcmdStartTransfer) {
+		log_cdc("NABU USB CDCLOG command-failed dep=%u cmd=%u status=%d reg=%08x rsc=%u active=%u state=%d\n",
+		    dep, cmd & 0xfu, status, reg, dep < 32u ? g_resources[dep] : 0u,
+		    (dep < 32u && g_ep_active[dep]) ? 1u : 0u, g_ep0_state);
+	} else if ((cmd & 0xfu) == kDepcmdStartTransfer && dep < 32u) {
 		g_resources[dep] = (reg >> kDepcmdParamShift) & 0x7fu;
+		g_ep_active[dep] = true;
 	}
 	return status;
 }
@@ -280,14 +295,18 @@ ep_enable(unsigned dep, uint32_t type, uint32_t maxpacket, uint32_t action)
 static void
 ep_end_transfer(unsigned dep, uint32_t rsc)
 {
-	const uint32_t resource = g_resources[dep];
 	(void)rsc;
-	if (resource == 0) {
+	if (dep >= 32u || !g_ep_active[dep]) {
 		return;
 	}
-	(void)ep_cmd(dep, kDepcmdEndTransfer | (1u << 11) |
+	const uint32_t resource = g_resources[dep];
+	(void)ep_cmd(dep, kDepcmdEndTransfer | kDepcmdHipriForcerm |
 	    ((resource & 0x7fu) << kDepcmdParamShift), 0, 0, 0, nullptr);
 	g_resources[dep] = 0;
+	g_ep_active[dep] = false;
+	/* Synchronous 1 ms completion wait per DWC_usb31 databook / Linux
+	 * dwc3_stop_active_transfer(force=true, interrupt=false). */
+	delay_us(1000);
 }
 
 static void
@@ -433,6 +452,11 @@ ep0_program(void)
 	g_ep0_zlp = false;
 	g_ep0_trbs = 0;
 	g_ep0_armed = 0;
+	g_ep0_armed_logged = false;
+	for (unsigned i = 0; i < 32u; ++i) {
+		g_resources[i] = 0;
+		g_ep_active[i] = false;
+	}
 	g_setups = 0;
 	g_events = 0;
 	g_data_eps_programmed = false;
@@ -492,9 +516,13 @@ ep0_arm_setup(void)
 	g_ep0_trbs = 1;
 	g_ep0_data_dep = 0;
 	g_ep0_armed = 0;
-	ep0_trb_prepare(0, g_ep0_pa, 8, kTrbctlControlSetup, false);
+	ep0_trb_prepare(0, g_ep0_pa + kEp0SetupBuf, 8, kTrbctlControlSetup, false);
 	ep0_trb_commit(1);
-	(void)ep0_start(0);
+	const int status = ep0_start(0);
+	if (status == 0 && !g_ep0_armed_logged) {
+		g_ep0_armed_logged = true;
+		log_cdc("NABU USB CDCLOG ep0=armed rsc=%u\n", g_resources[0]);
+	}
 }
 
 static uint8_t *
@@ -608,7 +636,7 @@ ep0_status(unsigned dep)
 {
 	g_ep0_state = kEp0Status;
 	g_ep0_trbs = 1;
-	ep0_trb_prepare(0, g_ep0_pa, 0,
+	ep0_trb_prepare(0, g_ep0_pa + kEp0SetupBuf, 0,
 	    g_ep0_three ? kTrbctlControlStatus3 : kTrbctlControlStatus2, false);
 	ep0_trb_commit(1);
 	const int status = ep0_start(dep);
@@ -661,8 +689,8 @@ disable_data_endpoints(void)
 static void
 ep0_setup(void)
 {
-	const uint32_t w0 = mrd(g_ep0, 0);
-	const uint32_t w1 = mrd(g_ep0, 4);
+	const uint32_t w0 = mrd(g_ep0, kEp0SetupBuf);
+	const uint32_t w1 = mrd(g_ep0, kEp0SetupBuf + 4u);
 	const uint8_t rt = w0 & 0xffu;
 	const uint8_t req = (w0 >> 8) & 0xffu;
 	const uint16_t val = (w0 >> 16) & 0xffffu;
@@ -875,6 +903,7 @@ handle_dep_event(uint32_t ev)
 	}
 	if (dep == 3) {
 		g_resources[3] = 0;
+		g_ep_active[3] = false;
 		bulk_complete();
 		return;
 	}
@@ -882,6 +911,7 @@ handle_dep_event(uint32_t ev)
 		return;
 	}
 	g_resources[dep] = 0;
+	g_ep_active[dep] = false;
 	if (g_ep0_state == kEp0Setup && dep == 0) {
 		ep0_setup();
 		return;
@@ -891,7 +921,7 @@ handle_dep_event(uint32_t ev)
 			log_cdc("NABU USB CDCLOG data-dep-mismatch dep=%u want=%u\n",
 			    dep, g_ep0_data_dep);
 		}
-		const uint32_t last = mrd(ep0_trb(g_ep0_trbs - 1), 2);
+		const uint32_t last = mrd(ep0_trb(g_ep0_trbs - 1), 8);
 		const unsigned trbsts = (last & kTrbSizeTrbstsMask) >>
 		    kTrbSizeTrbstsShift;
 		if (trbsts == kTrbstsSetupPending) {
@@ -921,16 +951,12 @@ handle_device_event(uint32_t ev)
 	const unsigned info = (ev >> 16) & 0x1ffu;
 	log_cdc("NABU USB CDCLOG devt type=%u info=%03x\n", type, info);
 	if (type == kDevEventReset) {
-		/* Linux dwc3_gadget_reset_interrupt: end active transfers, put
-		 * EP0 back into setup phase, clear test mode and the device
-		 * address, then re-arm SETUP. */
-		ep_end_transfer(0, 0);
-		ep_end_transfer(1, 0);
-		if (g_bulk_busy) {
+		/* Linux dwc3_gadget_reset_interrupt: end non-EP0 transfers, clear
+		 * test mode and device address, and only restart EP0 if it is not
+		 * already waiting in kEp0Setup with an active Control-Setup TRB. */
+		if (g_bulk_busy || g_ep_active[3]) {
 			ep_end_transfer(3, g_bulk_rsc);
 		}
-		(void)ep_cmd(0, kDepcmdSetStall, 0, 0, 0, nullptr);
-		(void)ep_cmd(0, kDepcmdClearStall, 0, 0, 0, nullptr);
 		uint32_t dctl = mrd(g_regs, kDwc3Dctl);
 		mwr(g_regs, kDwc3Dctl, dctl & ~kDctlTstctrlMask);
 		uint32_t dcfg = mrd(g_regs, kDwc3Dcfg);
@@ -941,7 +967,9 @@ handle_device_event(uint32_t ev)
 		g_bulk_busy = false;
 		disable_data_endpoints();
 		g_data_eps_programmed = false;
-		ep0_arm_setup();
+		if (g_ep0_state != kEp0Setup || !g_ep_active[0]) {
+			ep0_restart();
+		}
 	} else if (type == kDevEventConnectDone) {
 		const unsigned speed = mrd(g_regs, kDwc3Dsts) & kDstsConnectspdMask;
 		if (speed != kDcfgHighSpeed) {
@@ -953,14 +981,22 @@ handle_device_event(uint32_t ev)
 		dcfg &= ~kDcfgSpeedMask;
 		dcfg |= kDcfgHighSpeed;
 		mwr(g_regs, kDwc3Dcfg, dcfg);
+		(void)ep_enable(0, kEpTypeControl, 64, kDepcfgActionModify);
+		(void)ep_enable(1, kEpTypeControl, 64, kDepcfgActionModify);
 		log_cdc("NABU USB CDCLOG connect speed=%u dsts=%08x\n",
 		    mrd(g_regs, kDwc3Dsts) & kDstsConnectspdMask,
 		    mrd(g_regs, kDwc3Dsts));
 	} else if (type == kDevEventDisconnect) {
+		if (g_bulk_busy || g_ep_active[3]) {
+			ep_end_transfer(3, g_bulk_rsc);
+		}
 		g_bulk_busy = false;
 		g_bulk_enabled = false;
 		g_configured = 0;
 		disable_data_endpoints();
+		if (g_ep0_state != kEp0Setup) {
+			ep0_restart();
+		}
 	}
 }
 
@@ -1099,7 +1135,7 @@ usb_stop(void)
 	if (g_regs != nullptr) {
 		mwr(g_regs, kDwc3Devten, 0);
 		mwr(g_regs, kDwc3Gevten, 0);
-		if (g_bulk_busy) {
+		if (g_bulk_busy || g_ep_active[3]) {
 			ep_end_transfer(3, g_bulk_rsc);
 			g_bulk_busy = false;
 		}

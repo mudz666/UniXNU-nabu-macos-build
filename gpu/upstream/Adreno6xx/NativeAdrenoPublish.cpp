@@ -1126,6 +1126,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             }
 #endif
             publishSharedStatus();
+        } else if(method==NativeAdrenoMethodBoMap || method==NativeAdrenoMethodBoFree) {
+            publishSharedStatus();
         }
         if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
             if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
@@ -1447,12 +1449,6 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
 {
     if(handler)*handler=nullptr;
     if(!handler || !g.published)return kIOReturnNotReady;
-#if XNU_TARGET_OS_OSX
-    // Match the GOP client's privilege check before exposing writable scanout.
-    if(type==NativeAdrenoHandoffOpenType &&
-       IOUserClient::clientHasPrivilege(securityID,kIOClientPrivilegeAdministrator)!=kIOReturnSuccess)
-        return kIOReturnNotPrivileged;
-#endif
     /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so
      * that a sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. */
     if((type>>16)==NativeAdrenoPluginOpenType && (type&0xffff)) {
@@ -1590,11 +1586,24 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         native_adreno_open_log_count=native_adreno_open_log_count+1;
     }
     if(type==NativeAdrenoHandoffOpenType) {
+        char who[20]={};
+        proc_selfname(who,sizeof who);
+#if XNU_TARGET_OS_OSX
+        const bool privileged=owningTask==kernel_task ||
+            IOUserClient::clientHasPrivilege(securityID,kIOClientPrivilegeAdministrator)==kIOReturnSuccess ||
+            (!strncmp(who,kRenderServer,sizeof who) && !macf);
+        if(!privileged) {
+            connection->release();
+            if(__atomic_fetch_add(&gLogRefusals,1,__ATOMIC_RELAXED)<64) {
+                IOLog("NativeAdrenoMetal: open_refused process=%s type=%08x status=%08x handoff=1 macf=%u res=%u\n",
+                    who,uint32_t(type),uint32_t(kIOReturnNotPrivileged),macf,resolver);
+            }
+            return kIOReturnNotPrivileged;
+        }
+#endif
         connection->setHandoffOnly();
         *handler=connection;
         if(__atomic_fetch_add(&gLogOpens,1,__ATOMIC_RELAXED)<64) {
-            char who[20]={};
-            proc_selfname(who,sizeof who);
             IOLog("NativeAdrenoMetal: open_ok process=%s type=%08x handoff=1 macf=%u res=%u\n",
                 who,uint32_t(type),macf,resolver);
         }
@@ -2050,6 +2059,33 @@ extern "C" unsigned nabu_a640_display_snapshot(uint32_t *issued,uint32_t *retire
     IOLockUnlock(g.lock);
     return ok?2u:3u;
 }
+extern "C" volatile uint32_t native_adreno_a6xx_stats[24];
+extern "C" void nabu_a640_diag_snapshot(uint32_t *hwFence,uint32_t *activeJobs,
+    uint32_t *oldestJob,uint32_t *schedJobs,uint32_t *rptr,uint32_t *wptr,
+    uint32_t *pollTicks,uint32_t *irqFences)
+{
+    if(hwFence)*hwFence=0;
+    if(activeJobs)*activeJobs=0;
+    if(oldestJob)*oldestJob=0;
+    if(schedJobs)*schedJobs=0;
+    if(rptr)*rptr=0;
+    if(wptr)*wptr=0;
+    if(pollTicks)*pollTicks=__atomic_load_n(&native_adreno_a6xx_stats[15],__ATOMIC_RELAXED);
+    if(irqFences)*irqFences=__atomic_load_n(&native_adreno_a6xx_stats[14],__ATOMIC_RELAXED);
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.lock || !IOLockTryLock(g.lock))return;
+    if(g.ring) {
+        uint32_t hw=0;
+        if(g.ring->peekHardwareFence(&hw) && hwFence)*hwFence=hw;
+        if(rptr)*rptr=g.ring->readPointer();
+        if(wptr)*wptr=g.ring->writePointer();
+    }
+    if(g.submit) {
+        if(activeJobs)*activeJobs=uint32_t(g.submit->outstanding());
+        if(oldestJob)*oldestJob=g.submit->oldestActiveFence();
+        if(schedJobs)*schedJobs=g.submit->schedulerLiveJobs();
+    }
+    IOLockUnlock(g.lock);
+}
 #endif
 
 extern "C" int native_adreno_progress(uint32_t *submitted,uint32_t *completed)
@@ -2061,14 +2097,23 @@ extern "C" int native_adreno_progress(uint32_t *submitted,uint32_t *completed)
     IOReturn status=g.failed?kIOReturnNotReady:kIOReturnSuccess;
     *submitted=g.ring->lastSubmitted();
     uint32_t observed=0;
+    bool needsRetire=false;
     if(!status && *submitted) {
+        const uint32_t prevCompleted=g.ring->completedFence();
         const NativeAdrenoRingFence result=g.ring->observeFence(*submitted,nullptr,0,&observed);
         if(result==NativeAdrenoRingFencePoisoned) {
             status=kIOReturnIOError;
+        } else {
+            uint32_t issued=0,swRet=0;
+            const bool swOk=g.submit->softwareFenceStatus(&issued,&swRet,nullptr);
+            needsRetire=(!swOk || observed>swRet || observed>prevCompleted);
         }
     }
     *completed=observed;
     IOLockUnlock(g.lock);
+    if(needsRetire && g.completionCall) {
+        thread_call_enter(g.completionCall);
+    }
     return status?1:0;
 }
 extern "C" IOService *native_adreno_published_service()

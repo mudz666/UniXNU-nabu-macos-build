@@ -1210,18 +1210,21 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
         return kIOReturnNotReady;
     }
 
+    const uint32_t submitted = ring_->lastSubmitted();
+    if (!submitted) {
+        return kIOReturnSuccess;
+    }
+
+    uint32_t observed = 0;
+    const NativeAdrenoRingFence state = ring_->observeFence(submitted, nullptr, 0, &observed);
+    if (state == NativeAdrenoRingFencePoisoned) {
+        return poison();
+    }
+
     Job *completed[SubmitMaxJobs];
     size_t count = 0;
     for (auto &job : jobs_) {
-        if (!job.active) {
-            continue;
-        }
-
-        const NativeAdrenoRingFence state = ring_->observeFence(job.fence, nullptr, 0, nullptr);
-        if (state == NativeAdrenoRingFencePoisoned) {
-            return poison();
-        }
-        if (state != NativeAdrenoRingFenceComplete) {
+        if (!job.active || observed < job.fence) {
             continue;
         }
 
@@ -1243,6 +1246,22 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
     }
 
     return kIOReturnSuccess;
+}
+
+uint32_t NativeAdrenoSubmit::oldestActiveFence() const
+{
+    uint32_t oldest = 0;
+    for (const auto &job : jobs_) {
+        if (job.active && (!oldest || job.fence < oldest)) {
+            oldest = job.fence;
+        }
+    }
+    return oldest;
+}
+
+uint32_t NativeAdrenoSubmit::schedulerLiveJobs() const
+{
+    return scheduler_ ? scheduler_->liveJobs() : 0u;
 }
 
 IOReturn NativeAdrenoSubmit::releaseAfterDmaStopped()

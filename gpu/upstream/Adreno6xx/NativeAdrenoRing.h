@@ -111,11 +111,14 @@ public:
      * writes registers and never advances the ring. Timeout is not poison. */
     NativeAdrenoRingFence wait(uint32_t fence,const NativeAdrenoRingClock *,
         uint32_t timeout_us,uint32_t *observed);
-    /* Observe a previously issued fence without retiring or accounting for it.
-     * Used before a new submission waits on an earlier batch; only fence values
-     * this ring issued are accepted. Never writes a register. */
+    /* Observe a previously issued fence without retiring job references.
+     * Valid hardware fence observations monotonically advance completed_; only
+     * fence values this ring issued are accepted. Never writes a register. */
     NativeAdrenoRingFence observeFence(uint32_t fence,const NativeAdrenoRingClock *,
         uint32_t timeout_us,uint32_t *observed);
+    /* Read-only diagnostic sample of fence_[1] without updating completed_ or
+     * poisoning the ring. */
+    bool peekHardwareFence(uint32_t *observed) const;
     bool poisoned() const {return poisoned_;}
     /* A fatal GPU fault prevents further WPTR updates and retains live DMA. */
     void recordFault() {poisoned_=true;}
@@ -124,5 +127,6 @@ public:
     uint32_t completedFence() const {return completed_;}
     uint32_t submissions() const {return submissions_;}
     uint32_t readPointer() const {return rptr_shadow_;}
+    uint32_t writePointer() const {return next_;}
 };
 #endif

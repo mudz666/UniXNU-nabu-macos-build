@@ -124,6 +124,7 @@ constexpr uint32_t kDepcmdStatusMask = 0xfu << kDepcmdStatusShift;
 constexpr uint32_t kDepcmdCmdact = 1u << 10;
 constexpr uint32_t kDepcmdCmdioc = 1u << 8;
 constexpr uint32_t kDepcmdParamShift = 16;
+constexpr uint32_t kDepcmdHipriForcerm = 1u << 11;
 constexpr uint32_t kDepcmdSetEpConfig = 0x01u;
 constexpr uint32_t kDepcmdSetTransferResource = 0x02u;
 constexpr uint32_t kDepcmdSetStall = 0x04u;
@@ -178,6 +179,7 @@ constexpr uint32_t kTrbctlControlData = trbctl(5);
 /* Events */
 constexpr uint32_t kDepevtXferComplete = 1u;
 constexpr uint32_t kDepevtXferNotReady = 3u;
+constexpr uint32_t kDepevtEpCmdCmplt = 7u;
 constexpr uint32_t kDepevtStatusControlStatus = 2u;
 constexpr uint32_t kDevEventDisconnect = 0u;
 constexpr uint32_t kDevEventReset = 1u;

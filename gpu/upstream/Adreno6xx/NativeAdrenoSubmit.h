@@ -161,6 +161,8 @@ public:
     IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
     bool poisoned() const {return poisoned_;}
     size_t outstanding() const;
+    uint32_t oldestActiveFence() const;
+    uint32_t schedulerLiveJobs() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}
     /* M4.9 R2-1: Software-retired fence snapshot for the global RO status page. */
     bool softwareFenceStatus(uint32_t *issued,uint32_t *global_retired,uint32_t ring_retired[2]) const;

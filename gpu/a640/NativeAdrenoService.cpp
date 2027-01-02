@@ -68,6 +68,10 @@ extern "C" void native_adreno_fault(void);
 extern "C" void native_adreno_dma_stopped(void);
 extern "C" void native_adreno_gpu_interrupt(bool failed);
 extern "C" int native_adreno_progress(uint32_t *,uint32_t *);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" unsigned nabu_a640_display_snapshot(uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *);
+extern "C" void nabu_a640_diag_snapshot(uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *);
+#endif
 /* Fixed diagnostic layouts exported by the pinned NativeAdrenoPublish.cpp.
  * The observation regression checks the complete field layout at both sites. */
 extern "C" {
@@ -650,6 +654,9 @@ void A640State::gpuInterrupt(void *cookie)
     }
 #if defined(NABU_GPU_METAL) && NABU_GPU_METAL
     if(failed || (result.flags&NativeAdrenoIrqFence)) {
+        if(result.flags&NativeAdrenoIrqFence) {
+            __atomic_fetch_add(&native_adreno_a6xx_stats[14],1u,__ATOMIC_RELAXED);
+        }
         /* Fence completion and faults drive the published scheduler; this is
          * an explicit no-op before a publish. */
         native_adreno_gpu_interrupt(failed);
@@ -1327,6 +1334,7 @@ void A640State::poll()
         return;
     }
 
+    __atomic_fetch_add(&native_adreno_a6xx_stats[15],1u,__ATOMIC_RELAXED);
     native_adreno_poll_irqs();
     IOReturn gmuStatus=smmuProvider_.observe();
     if(!gmuStatus) {
@@ -1364,6 +1372,14 @@ void A640State::poll()
             IOLog("NativeAdrenoA6xx: watchdog timeout submitted=%u completed=%u elapsed_us=%llu rptr=%08x(%d) wptr=%08x(%d) rbbm_status=%08x(%d)\n",
                 submitted,completed,static_cast<unsigned long long>(current-watchedSince_),
                 rptr,rptrErr,wptr,wptrErr,rbbm,rbbmErr);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            uint32_t dIssued=0,dRetired=0,dEpoch=0,dWs=0,dWsFence=0;
+            const unsigned dState=nabu_a640_display_snapshot(&dIssued,&dRetired,&dEpoch,&dWs,&dWsFence);
+            uint32_t hw=0,jobs=0,oldest=0,sched=0,dr=0,dw=0,polls=0,irqs=0;
+            nabu_a640_diag_snapshot(&hw,&jobs,&oldest,&sched,&dr,&dw,&polls,&irqs);
+            IOLog("NativeAdrenoA6xx: watchdog sw_state=%u sw_retired=%u hw=%u jobs=%u oldest=%u sched=%u ring=%u/%u poll=%u irqs=%u\n",
+                dState,dRetired,hw,jobs,oldest,sched,dr,dw,polls,irqs);
+#endif
         }
         fail(status?status:(timeout?kIOReturnTimeout:kIOReturnIOError));
         return;
