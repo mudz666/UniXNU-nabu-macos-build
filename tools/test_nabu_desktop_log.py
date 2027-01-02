@@ -10,6 +10,25 @@ import nabu_desktop_log as desktop_log  # noqa: E402
 
 
 class NabuDesktopLogTest(unittest.TestCase):
+    def test_latency_bounds_and_missing_temperature(self):
+        result = desktop_log.summarize([
+            "nabu-perf: tick=1 ms=5002 vote_mhz=100,200,300 battery_centi=-32768 misses=3",
+            "nabu-latency: tick=1 rotate=0,10,8,0,0,1,1",
+            "nabu-latency: tick=1 read=0,0,0,0,0,0,1",
+            "nabu-latency: tick=2 input=1,2",
+        ])
+        w = result['performance_windows'][1]
+        self.assertEqual(w['vote_mhz'], [100, 200, 300])
+        self.assertIsNone(w['battery_centi'])
+        self.assertEqual(w['latency']['rotate'], dict(samples=20, p50_upper_us=8333,
+                         p95_upper_us=100000, over_50ms=2, over_100ms=1))
+        self.assertIsNone(w['latency']['read']['p95_upper_us'])
+        self.assertEqual(result['incomplete_latency_rows'], 1)
+
+    def test_multiple_perf_boots_rejected(self):
+        with self.assertRaises(ValueError):
+            desktop_log.summarize(["nabu-perf: tick=1 ms=5000"] * 2)
+
     def test_legacy_rec001_backwards_compatible(self):
         capture = TOOLS.parent / "out/rec-001/console.log"
         if not capture.is_file():

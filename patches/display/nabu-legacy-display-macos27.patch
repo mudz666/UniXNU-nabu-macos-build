@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index a43cdb4..8325eaf 100644
+index a43cdb4..3f83bc2 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -21,6 +21,9 @@
@@ -882,7 +882,7 @@ index a43cdb4..8325eaf 100644
              // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
              native_legacy_swap_stage(1);countFormat(half?7:6);
              obsPath(half?3:2);
-@@ -3107,25 +3780,121 @@ public:
+@@ -3107,25 +3780,133 @@ public:
              }
              return;
          }
@@ -930,7 +930,12 @@ index a43cdb4..8325eaf 100644
 +                        }
 +                        shadowValid=false;
 +                        invalidateRot270Dirty();
-+                        nabu_dpu5_flip_commit(flipBuf);
++                        if(!nabu_dpu5_flip_commit(flipBuf)) {
++                            ++nabuGpuBlitFail;
++                            native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++                            finishTransfer(request,true,mach_absolute_time());
++                            return;
++                        }
 +                        ++nabuGpuBlitOk;
 +                        nabuGpuBlitTotalUs+=blitUs;
 +                        const uint64_t sw=++nabuStatusSwaps;
@@ -1000,7 +1005,14 @@ index a43cdb4..8325eaf 100644
              }
 -            __asm__ volatile("dsb sy" ::: "memory");
 +            if(flipBuf>=0 && &nabu_dpu5_flip_commit) {
-+                nabu_dpu5_flip_commit(flipBuf);
++                if(!nabu_dpu5_flip_commit(flipBuf)) {
++                    OSSafeReleaseNULL(source);
++                    shadowValid=false;
++                    invalidateRot270Dirty();
++                    native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++                    finishTransfer(request,true,mach_absolute_time());
++                    return;
++                }
 +            } else {
 +                __asm__ volatile("dsb sy" ::: "memory");
 +            }
@@ -1011,7 +1023,7 @@ index a43cdb4..8325eaf 100644
              {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
              shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);obsPath(half?5:4);
              native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-@@ -3147,6 +3916,63 @@ public:
+@@ -3147,6 +3928,70 @@ public:
              finishTransfer(request,false,mach_absolute_time());
              return;
          }
@@ -1050,7 +1062,14 @@ index a43cdb4..8325eaf 100644
 +                nabuDirtyTilesLast=dirtyTiles;
 +            }
 +            if(flipBuf>=0 && &nabu_dpu5_flip_commit) {
-+                nabu_dpu5_flip_commit(flipBuf);
++                if(!nabu_dpu5_flip_commit(flipBuf)) {
++                    OSSafeReleaseNULL(source);
++                    shadowValid=false;
++                    invalidateRot270Dirty();
++                    native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++                    finishTransfer(request,true,mach_absolute_time());
++                    return;
++                }
 +            } else {
 +                __asm__ volatile("dsb sy" ::: "memory");
 +            }
@@ -1075,7 +1094,7 @@ index a43cdb4..8325eaf 100644
          if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
              bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
              source->getLength(),sourceStride,width,height)) {
-@@ -3182,11 +4008,54 @@ public:
+@@ -3182,11 +4027,54 @@ public:
              stored=length;
          }
          __asm__ volatile("dsb sy" ::: "memory");
@@ -1104,10 +1123,10 @@ index a43cdb4..8325eaf 100644
 +        const OriginalLegacySwapRequest *request=gpuRequest;
 +        if(!request)return;
 +        gpuRequest=nullptr;
++        if(status==kIOReturnSuccess && (flipBuf<0 || !&nabu_dpu5_flip_commit ||
++                                        !nabu_dpu5_flip_commit(flipBuf)))
++            status=kIOReturnNotReady;
 +        if(status==kIOReturnSuccess) {
-+            if(flipBuf>=0 && &nabu_dpu5_flip_commit) {
-+                nabu_dpu5_flip_commit(flipBuf);
-+            }
 +            ++nabuGpuBlitOk;
 +            nabuGpuBlitTotalUs+=blitUs;
 +            const uint64_t sw=++nabuStatusSwaps;
@@ -1130,7 +1149,7 @@ index a43cdb4..8325eaf 100644
      // The GPU client reported its copy (status 0) or lost it. Success retires the swap like a finished copy; anything else uses the CPU copy.
      void finishGpuSwap(int status) {
          const OriginalLegacySwapRequest *request=gpuRequest;
-@@ -3458,6 +4327,7 @@ public:
+@@ -3458,6 +4346,7 @@ public:
      void handOffConsole() {
          if(consoleReleased)return;
          consoleReleased=true;
@@ -1138,7 +1157,7 @@ index a43cdb4..8325eaf 100644
          vc_progress_set(FALSE,0);
          PE_initialize_console(nullptr,kPEDisableScreen);
      }
-@@ -3622,13 +4492,26 @@ public:
+@@ -3622,13 +4511,26 @@ public:
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
              handOffConsole();
  #endif
@@ -1166,7 +1185,7 @@ index a43cdb4..8325eaf 100644
          native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
          return accepted;
      }
-@@ -3693,10 +4576,23 @@ public:
+@@ -3693,10 +4595,23 @@ public:
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
              handOffConsole();
  #endif
@@ -1191,7 +1210,7 @@ index a43cdb4..8325eaf 100644
          native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
      }
      // The original slot-188 caller passes a uint32_t output and consumes an
-@@ -3747,14 +4643,20 @@ public:
+@@ -3747,14 +4662,20 @@ public:
             !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
             video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
             video.v_rowBytes>UINT64_MAX/video.v_height)return false;
@@ -1215,7 +1234,7 @@ index a43cdb4..8325eaf 100644
              if(valid) {
                  OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
                  valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
-@@ -3804,7 +4706,12 @@ public:
+@@ -3804,7 +4725,12 @@ public:
          word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
          word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
          OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
@@ -1229,7 +1248,7 @@ index a43cdb4..8325eaf 100644
          OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
          OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
          OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
-@@ -3824,7 +4731,7 @@ public:
+@@ -3824,7 +4750,7 @@ public:
              if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
                 !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
              if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) || !attributes->setObject("ProductAttributes",product) ||
@@ -1238,7 +1257,7 @@ index a43cdb4..8325eaf 100644
                 !attributes->setObject("DefaultWhitePoint",white) || !attributes->setObject("SupportsStandby",kOSBooleanTrue) ||
                 !putNumber(attributes,"ContinuousFrequencySupport",3) ||
                 !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
-@@ -3938,7 +4845,11 @@ public:
+@@ -3938,7 +4864,11 @@ public:
      static void attachDisplayObject(void *context,wait_result_t) {
          NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
          const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
@@ -1251,7 +1270,7 @@ index a43cdb4..8325eaf 100644
          IOService *display=OSDynamicCast(IOService,object);
          OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
          bool attached=false;
-@@ -3962,7 +4873,13 @@ public:
+@@ -3962,7 +4892,13 @@ public:
      // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
      uint32_t colorRemapMode=0;
      IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {

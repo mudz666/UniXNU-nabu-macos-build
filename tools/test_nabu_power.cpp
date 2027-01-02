@@ -2,6 +2,7 @@
 // Source: buhuo666/xiaomi-pad5-nabu-ipad-os@f13daed969a573c8b95f51b1144946480f25573f
 // patches/nabu-power/NabuPowerReadingsTest.cpp, adapted for nabu macOS.
 #include "../package/NabuPowerReadings.h"
+#include "../package/NabuTypecSample.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,8 +29,41 @@ static void word(uint32_t address, uint16_t value)
     registers[address + 1] = uint8_t(value >> 8);
 }
 
+static void test_typec()
+{
+    NabuTypecSample sample;
+    unsigned calls = 0;
+    // A valid sink must not depend on a second (source) transaction.
+    assert(sample.read([&](uint8_t reg, uint8_t *out) {
+        ++calls;
+        assert(reg == 6);
+        *out = 2;
+        return true;
+    }));
+    assert(calls == 1 && sample.sink == 2 && !sample.errors);
+    calls = 0;
+    assert(sample.read([&](uint8_t reg, uint8_t *out) {
+        ++calls;
+        if (reg == 8) return false;
+        *out = calls == 1 ? 0 : 4;
+        return true;
+    }));
+    assert(calls == 3 && sample.sink == 4 && sample.errors == 1);
+    calls = 0;
+    assert(!sample.read([&](uint8_t, uint8_t *) { ++calls; return false; }));
+    assert(calls == 2 && sample.errors == 2);
+    for (unsigned src = 0; src <= 1; ++src) {
+        assert(sample.read([&](uint8_t reg, uint8_t *out) {
+            *out = reg == 8 ? static_cast<uint8_t>(src) : 0;
+            return true;
+        }));
+        assert(sample.sink == 0 && sample.source == src && !sample.errors);
+    }
+}
+
 int main()
 {
+    test_typec();
     registers[0x24009] = registers[0x2400a] = 255;
     word(0x241a0, 36044); word(0x241a6, 36044); // 4.400 V
     word(0x241a2, 0xfc00); word(0x241a8, 0xfc00); // -1024 counts: +499 mA into pack

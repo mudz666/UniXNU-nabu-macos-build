@@ -15,6 +15,7 @@
 #include "NabuFastCharge.h"
 #include "GeniI2c.h"
 #include "NabuSpmi.h"
+#include "NabuTypecSample.h"
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -52,8 +53,6 @@ constexpr uint8_t kUsbinIclCfg       = 0x70u;  // 50 mA/LSB
 constexpr uint8_t kUsbinAiclOptCfg   = 0x80u;  // 0x80 = SUSPEND_ON_COLLAPSE, periodic AICL off
 
 // TYPEC (0x215)
-constexpr uint8_t kTypecSnkSts = 0x06u;  // BIT(1)=Rp3.0A, BIT(2)=Rp1.5A, [3:0]!=0 attached
-constexpr uint8_t kTypecSrcSts = 0x08u;  // [3:0]!=0 OTG host peripheral attached
 
 // MISC (0x216)
 constexpr uint8_t kMiscWdCfg          = 0x51u;
@@ -706,6 +705,7 @@ static void hardExitPps(const char *reason, bool request5v) {
         gFc.ppsCooldownUntilMs = nowMs() + kPpsCooldownMs;
         if (gFc.pdPhyReady && gFc.attached &&
             strcmp(reason, "unplug") != 0 &&
+            strcmp(reason, "typec_io") != 0 &&
             strcmp(reason, "otg_host") != 0 &&
             strcmp(reason, "hard_reset") != 0 &&
             strcmp(reason, "soft_reset") != 0 &&
@@ -1164,15 +1164,25 @@ static uint32_t fastChargeTickLocked() {
     }
 
     NabuSpmi &spmi = NabuSpmi::shared();
-    uint8_t snkSts = 0, srcSts = 0;
-    const bool readOk = spmi.read8Ppid(kPpidTypec, kTypecSnkSts, &snkSts) &&
-                        spmi.read8Ppid(kPpidTypec, kTypecSrcSts, &srcSts);
+    NabuTypecSample sample;
+    const bool readOk = sample.read([&spmi](uint8_t reg, uint8_t *value) {
+        return spmi.read8Ppid(kPpidTypec, reg, value);
+    });
+    if (sample.errors) {
+        static unsigned retries, failures;
+        ++retries;
+        if (!readOk) ++failures;
+        if (retries <= 4 || !(retries & (retries - 1)))
+            IOLog("NabuFastCharge: Type-C retries=%u failures=%u\n", retries, failures);
+    }
+    const uint8_t snkSts = sample.sink, srcSts = sample.source;
     const bool isSink = readOk && ((snkSts & 0x0Fu) != 0u);
     const bool isHost = readOk && !isSink && ((srcSts & 0x0Fu) != 0u);
 
     if (!isSink) {
         if (gFc.attached) {
-            hardExitPps(isHost ? "otg_host" : "unplug", false);
+            // Preserve the immediate safe shutdown on persistent bus errors.
+            hardExitPps(!readOk ? "typec_io" : (isHost ? "otg_host" : "unplug"), false);
             pdPhyDisable();
             gFc.attached = false;
             gFc.pdPhyReady = false;
@@ -1181,7 +1191,10 @@ static uint32_t fastChargeTickLocked() {
             gFc.rpMa = 0;
             gFc.hasPps = false;
             gFc.state = FcDetached;
-            IOLog("NabuFastCharge: charger detached (snk=0x%02x src=0x%02x)\n", snkSts, srcSts);
+            if (readOk)
+                IOLog("NabuFastCharge: charger detached (snk=0x%02x src=0x%02x)\n", snkSts, srcSts);
+            else
+                IOLog("NabuFastCharge: Type-C unavailable, charging session stopped\n");
         }
         return kTickSteadyMs;
     }

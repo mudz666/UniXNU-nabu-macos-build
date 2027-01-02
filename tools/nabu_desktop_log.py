@@ -7,6 +7,25 @@ from pathlib import Path
 SAMPLE = re.compile(r'nabu-(desktop|heartbeat): (.+)')
 FIELD = re.compile(r'\b([a-z_]+)=(\d+)\b')
 REQUIRED = {'state', 'swaps', 'transfers', 'ws', 'ws_fence', 'issued', 'retired', 'epoch'}
+LATENCY = re.compile(r'nabu-latency: tick=(\d+) (drain|rotate|flush|commit|input|read|write|other|source)=(\d+(?:,\d+){6})(?![\d,])')
+LIMITS_US = (1000, 8333, 16667, 33333, 50000, 100000, None)
+
+
+def latency_summary(bins):
+    """Upper bounds, not interpolated timings. None means above 100 ms."""
+    n = sum(bins)
+    if not n:
+        return {'samples': 0}
+
+    def bound(percent):
+        seen = 0
+        for limit, count in zip(LIMITS_US, bins):
+            seen += count
+            if seen * 100 >= n * percent:
+                return limit
+
+    return dict(samples=n, p50_upper_us=bound(50), p95_upper_us=bound(95),
+                over_50ms=sum(bins[-2:]), over_100ms=bins[-1])
 
 
 def summarize(lines):
@@ -22,7 +41,34 @@ def summarize(lines):
     last_diag = None
     tail_stalled = False
     prev_hb = None
+    windows = {}
+    last_ms = None
     for line in lines:
+        if 'nabu-perf: ' in line:
+            data = line.split('nabu-perf: ', 1)[1]
+            fields = {k: int(v) for k, v in re.findall(r'\b([a-z_]+)=(-?\d+)(?=\s|$)', data)}
+            if 'tick' in fields and 'ms' in fields:
+                tick = fields.pop('tick')
+                if windows and (tick <= max(windows) or fields['ms'] <= last_ms):
+                    raise ValueError('Non-monotonic performance samples. Supply a single boot.')
+                votes = re.search(r'\bvote_mhz=(\d+,\d+,\d+)\b', data)
+                if votes:
+                    fields['vote_mhz'] = list(map(int, votes[1].split(',')))
+                if fields.get('battery_centi') == -32768:
+                    fields['battery_centi'] = None
+                last_ms = fields['ms']
+                windows[tick] = dict(fields, latency={})
+            continue
+        if 'nabu-latency: ' in line:
+            entry = LATENCY.search(line)
+            if entry and int(entry[1]) in windows:
+                window = windows[int(entry[1])]['latency']
+                if entry[2] in window:
+                    raise ValueError('Repeated latency histogram.')
+                window[entry[2]] = latency_summary(list(map(int, entry[3].split(','))))
+            else:
+                counts['incomplete_latency_rows'] = counts.get('incomplete_latency_rows', 0) + 1
+            continue
         if 'NativeAdrenoA6xx: watchdog timeout' in line:
             counts['timeouts'] += 1
         match = SAMPLE.search(line)
@@ -99,6 +145,8 @@ def summarize(lines):
             poll_ticks_delta=last_diag['poll'] - first_poll,
             stall_diagnosis=diagnosis,
         )
+    if windows:
+        counts['performance_windows'] = windows
     return counts
 
 
@@ -109,6 +157,6 @@ if __name__ == '__main__':
     with args.capture.open(encoding='utf-8', errors='replace') as capture:
         result = summarize(capture)
     print(json.dumps(result, indent=2))
-    if not result['samples']:
+    if not result['samples'] and not result.get('performance_windows'):
         raise SystemExit('No complete desktop samples. No inference about GPU usage is possible.')
     print('Temporal correlation only. Confirm actual composition with a render trace and visible window changes.')

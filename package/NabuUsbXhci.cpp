@@ -24,6 +24,7 @@
 #include <pexpert/pexpert.h>
 
 #include "NabuUsbSmmu.h"
+#include "NabuSpmi.h"
 #include "OriginalUsbXhciABI.h"
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -491,6 +492,8 @@ bool stage3PhyAndDwc3(const MmioRegion &gcc) {
 // Stage 4: PM8150B 5V OTG VBUS Boost via SM8150 SPMI Arbiter v5 (fail-open)
 // ---------------------------------------------------------------------------
 bool spmiReadByteV5(const MmioRegion &obs, uint16_t apid, uint8_t regOff, uint8_t &outVal) {
+    NabuSpmi::Transaction transaction;
+    if (!transaction) return false;
     const uint32_t ch = 0x80u * apid;  // EE 0 observer channel
     const uint32_t cmd = (1u << 27) | (static_cast<uint32_t>(regOff) << 4) | 0u;  // EXT_READL, bc=0 (1 byte)
     wr32(obs, ch + 0x00u, cmd);
@@ -511,6 +514,8 @@ bool spmiReadByteV5(const MmioRegion &obs, uint16_t apid, uint8_t regOff, uint8_
 }
 
 bool spmiWriteByteV5(const MmioRegion &rwCh, uint8_t regOff, uint8_t val) {
+    NabuSpmi::Transaction transaction;
+    if (!transaction) return false;
     wr32(rwCh, 0x10u, val);  // WDATA0
     const uint32_t cmd = (0u << 27) | (static_cast<uint32_t>(regOff) << 4) | 0u;  // EXT_WRITEL, bc=0 (1 byte)
     wr32(rwCh, 0x00u, cmd);
@@ -548,7 +553,9 @@ void pollTypecDrp() {
         if (spmiReadByteV5(gDrpObs, gDrpOtgApid, 0x40u, otgEn)) {
             const uint8_t next = wantVbus ? static_cast<uint8_t>(otgEn | 1u)
                                           : static_cast<uint8_t>(otgEn & ~1u);
-            (void)spmiWriteByteV5(gDrpOtgRw, 0x40u, next);
+            if (next != otgEn && !spmiWriteByteV5(gDrpOtgRw, 0x40u, next)) return;
+        } else {
+            return;
         }
         gDrpLastVbus = vbusInt;
     }

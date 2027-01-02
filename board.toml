@@ -229,7 +229,7 @@ text_fixups = [
 ]
 kernel_args = [
   "cpus=8", "smp=1",
-  "nabu-ramoops=0",
+  "nabu-ramoops=0", "nabu-perf=1",
   "kt_fixed_zones=120", "-no_slto_panic",
   "vm_compression_limit=524288", "cpufreq=3",
   "use_contiguous_hint=0",

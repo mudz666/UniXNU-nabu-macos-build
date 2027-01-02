@@ -18,6 +18,7 @@
 #include <pexpert/pexpert.h>
 #include "NabuFastCharge.h"
 #include "NabuSpmi.h"
+#include "NabuPerf.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -240,6 +241,7 @@ class NabuBattery : public IOPMPowerSource {
             full = external && (pct == 100u);
         }
 
+        __atomic_store_n(&NabuPerf::stats.batteryCentiC, tempValid ? tempCentiC : -32768, __ATOMIC_RELAXED);
         nabu_fastchg_update_battery(mv, ma, pct, tempCentiC, tempValid);
 
         uint32_t adptW = 0, adptMv = 0, adptMa = 0;

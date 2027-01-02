@@ -16,6 +16,39 @@
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include "NabuGopFence.h"
+#include "NabuPerf.h"
+
+NabuPerf::Counters NabuPerf::stats = {};
+extern "C" unsigned nabu_cpu_vote_mhz(unsigned);
+extern "C" {
+extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_wire_count;
+}
+
+static void logPerf(unsigned tick) {
+    using namespace NabuPerf;
+    static const char *const keys[] = {"drain","rotate","flush","commit","input","read","write","other","source"};
+    static_assert(sizeof(keys) / sizeof(keys[0]) == Count, "perf labels");
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    IOLog("nabu-perf: tick=%u ms=%llu free=%u active=%u wired=%u vote_mhz=%u,%u,%u battery_centi=%d drain_to=%u flush_to=%u io_err=%u rot_err=%u misses=%u\n",
+          tick, (unsigned long long)(ns / 1000000), vm_page_free_count, vm_page_active_count,
+          vm_page_wire_count, nabu_cpu_vote_mhz(1), nabu_cpu_vote_mhz(2), nabu_cpu_vote_mhz(3),
+          __atomic_load_n(&stats.batteryCentiC, __ATOMIC_RELAXED),
+          __atomic_load_n(&stats.drainTimeout, __ATOMIC_RELAXED),
+          __atomic_load_n(&stats.flushTimeout, __ATOMIC_RELAXED),
+          __atomic_load_n(&stats.ioError, __ATOMIC_RELAXED),
+          __atomic_load_n(&stats.rotateError, __ATOMIC_RELAXED),
+          __atomic_load_n(&stats.cacheMiss, __ATOMIC_RELAXED));
+    for (unsigned i = 0; i < Count; ++i) {
+        unsigned b[Bins], any = 0;
+        for (unsigned j = 0; j < Bins; ++j) {
+            b[j] = __atomic_exchange_n(&stats.hist[i][j], 0u, __ATOMIC_RELAXED);
+            any |= b[j];
+        }
+        if (any) IOLog("nabu-latency: tick=%u %s=%u,%u,%u,%u,%u,%u,%u\n",
+                       tick, keys[i], b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+    }
+}
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -351,6 +384,10 @@ void native_legacy_vsync_observed(unsigned event, unsigned hz) {
 }
 
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
+    if (accepted && NabuPerf::active()) {
+        const uint64_t touch = __atomic_exchange_n(&NabuPerf::stats.firstTouch, 0ull, __ATOMIC_RELAXED);
+        if (touch) NabuPerf::elapsed(NabuPerf::InputGap, touch, mach_absolute_time());
+    }
     if (accepted) native_legacy_swap_stage(0);
     if (accepted) native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
     else { native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1; recordRejectedSwap(reason, request, surface); }
@@ -421,8 +458,12 @@ extern "C" void nabu_a640_diag_snapshot(uint32_t *, uint32_t *, uint32_t *, uint
 // Diagnostic boots only. Sample independently of the swap callback so an
 // idle desktop, a stopped display queue and a busy GPU lock are distinguishable.
 static void nabuDesktopHeartbeat(void *, wait_result_t) {
+    unsigned perf = 0;
+    PE_parse_boot_argn("nabu-perf", &perf, sizeof(perf));
+    __atomic_store_n(&NabuPerf::stats.enabled, perf == 1 ? 1u : 0u, __ATOMIC_RELAXED);
     for (unsigned tick = 1; tick <= 180; ++tick) {
         IOSleep(5000);
+        if (perf == 1) logPerf(tick);
         NativeAdrenoSurfaceFenceInfo info;
         uint32_t submits, fence;
         nabuGopSnapshot(info, submits, fence);
@@ -438,6 +479,7 @@ static void nabuDesktopHeartbeat(void *, wait_result_t) {
                (unsigned)native_legacy_direct[2], (unsigned)native_legacy_direct[3],
                (unsigned)native_ufs_dpu_state);
     }
+    __atomic_store_n(&NabuPerf::stats.enabled, 0u, __ATOMIC_RELAXED);
     thread_terminate(current_thread());
 }
 
@@ -738,7 +780,9 @@ void native_legacy_display_late_probe(void) {
                         startGpuPresenter(parent, nub);
                         unsigned diagnostics = 0;
                         PE_parse_boot_argn("nabu-ramoops", &diagnostics, sizeof(diagnostics));
-                        if (diagnostics == 1) {
+                        unsigned perf = 0;
+                        PE_parse_boot_argn("nabu-perf", &perf, sizeof(perf));
+                        if (diagnostics == 1 || perf == 1) {
                             thread_t worker = nullptr;
                             const kern_return_t kr = kernel_thread_start(nabuDesktopHeartbeat, nullptr, &worker);
                             if (kr == KERN_SUCCESS) thread_deallocate(worker);

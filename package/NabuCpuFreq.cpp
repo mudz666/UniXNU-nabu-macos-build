@@ -191,6 +191,11 @@ static void reVoteCallback(thread_call_param_t, thread_call_param_t) {
 
 }  // namespace
 
+extern "C" unsigned nabu_cpu_vote_mhz(unsigned domain) {
+    if (domain >= 4 || !gDomains[domain].enabled || !gDomains[domain].regs) return 0;
+    return currentVoteMhz(gDomains[domain].regs);
+}
+
 extern "C" void nabu_cpufreq_start(void) {
     if (gStarted) return;
     gStarted = true;

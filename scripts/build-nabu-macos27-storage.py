@@ -255,6 +255,20 @@ def patch_sm8150_ufs(src_dir):
         '  nabuBusyWaitUs (attempt < 4 ? 50U << attempt : 1000U);\n',
         'RootCommands.h hostRetryable busy wait',
     )
+    cmds = replace_exact(
+        cmds,
+        '  __atomic_store_n (&gSlotIssuedAt[slot.index], 0, __ATOMIC_RELAXED);\n',
+        '  if (NabuPerf::active ()) {\n'
+        '    const uint64_t issued = __atomic_load_n (&gSlotIssuedAt[slot.index], __ATOMIC_RELAXED);\n'
+        '    if (end == UfsTransferEnd::Completed && state.ocs == 0) {\n'
+        '      const auto metric = !dataBytes ? NabuPerf::Other : direction == 2 ? NabuPerf::Read :\n'
+        '                          direction == 1 ? NabuPerf::Write : NabuPerf::Other;\n'
+        '      NabuPerf::elapsed (metric, issued, mach_absolute_time ());\n'
+        '    } else NabuPerf::error (NabuPerf::stats.ioError);\n'
+        '  }\n'
+        '  __atomic_store_n (&gSlotIssuedAt[slot.index], 0, __ATOMIC_RELAXED);\n',
+        'RootCommands.h doorbell to completion timing',
+    )
     cmds_path.write_text(cmds, encoding='utf-8')
 
     # 3. RootLayout.h -> target GPT partition "nabu_system" and log discovered GPT partitions
@@ -306,6 +320,7 @@ def patch_sm8150_ufs(src_dir):
         '#include "WriteBooster.h"\n',
         '#include "WriteBooster.h"\n'
         '#include <kern/clock.h>\n'
+        '#include "NabuPerf.h"\n'
         'static void nabuBusyWaitUs (uint32_t usec)\n'
         '{\n'
         '  uint64_t deadline = 0;\n'
@@ -1344,6 +1359,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     ufs_work = out / 'ufs-src'
     shutil.rmtree(ufs_work, ignore_errors=True)
     shutil.copytree(ufs_upstream, ufs_work, ignore=shutil.ignore_patterns('.git', 'tests'))
+    shutil.copyfile(device / 'package/NabuPerf.h', ufs_work / 'NabuPerf.h')
     patch_sm8150_ufs(ufs_work)
 
     obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'

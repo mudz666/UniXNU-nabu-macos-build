@@ -234,6 +234,9 @@ def main():
                 shutil.copyfile(path, staged / path.name)
                 source_hashes[path.relative_to(device).as_posix()] = sha(path.read_bytes())
 
+    perf = device / 'package/NabuPerf.h'
+    shutil.copyfile(perf, staged / perf.name)
+    source_hashes['package/NabuPerf.h'] = sha(perf.read_bytes())
     fw_c = staged / 'embedded-a640-firmware.c'
     fw_meta = generate_embedded_firmware(device / '.cache/firmware', fw_c)
     source_id = sha(json.dumps({'sources': source_hashes, 'firmware': fw_meta},

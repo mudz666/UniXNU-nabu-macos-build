@@ -3,6 +3,7 @@
 // All register offsets and bitfields verified against Mesa a6xx.xml & adreno_pm4.xml.
 
 #include "AdrenoPM4.h"
+#include "NabuPerf.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoRing.h"
@@ -311,6 +312,8 @@ static IOReturn acquireSrcSlot(NativeAdrenoVm *vm, uint32_t output_bits,
         }
     }
 
+    // Skip busy checks on newer slots once an older reusable slot is known.
+    if (NabuPerf::active()) __atomic_fetch_add(&NabuPerf::stats.cacheMiss, 1u, __ATOMIC_RELAXED);
     // 2. Find an empty slot, or evict the least-recently-used non-busy slot.
     int chosen = -1;
     uint64_t oldest = UINT64_MAX;
@@ -321,7 +324,7 @@ static IOReturn acquireSrcSlot(NativeAdrenoVm *vm, uint32_t output_bits,
             chosen = static_cast<int>(i);
             break;
         }
-        if (!vm->resourceBusy(s.handle) && s.lastUsed < oldest) {
+        if (s.lastUsed < oldest && !vm->resourceBusy(s.handle)) {
             oldest = s.lastUsed;
             chosen = static_cast<int>(i);
         }
@@ -555,6 +558,7 @@ static IOReturn drainSchedulerQueuedLocked(NativeAdrenoSubmit *submit, IOLock *l
             return kIOReturnSuccess;
         }
         if (mach_absolute_time() >= deadline) {
+            NabuPerf::error(NabuPerf::stats.drainTimeout);
             return kIOReturnSuccess;
         }
         uint64_t slice = 0;
@@ -618,7 +622,9 @@ extern "C" IOReturn nabu_gpu_rotate_blit_locked(
 
     // Drain all queued scheduler jobs onto the hardware ring so CP_BLIT never cuts ahead of
     // WindowServer's multi-pass Metal rendering (e.g. Launchpad blur / Dynamic Island).
+    const uint64_t drainStart = NabuPerf::active() ? mach_absolute_time() : 0;
     const IOReturn drainSt = drainSchedulerQueuedLocked(submit, lock, completionEvent);
+    if (drainStart) NabuPerf::elapsed(NabuPerf::Drain, drainStart, mach_absolute_time());
     if (drainSt != kIOReturnSuccess) {
         return drainSt;
     }
@@ -635,7 +641,9 @@ extern "C" IOReturn nabu_gpu_rotate_blit_locked(
     }
 
     SrcSlot *srcSlot = nullptr;
+    const uint64_t mapStart = NabuPerf::active() ? mach_absolute_time() : 0;
     st = acquireSrcSlot(vm, output_bits, srcMem, &srcSlot);
+    if (mapStart) NabuPerf::elapsed(NabuPerf::Source, mapStart, mach_absolute_time());
     if (st != kIOReturnSuccess || !srcSlot) {
         return st ? st : kIOReturnNoResources;
     }
@@ -711,6 +719,7 @@ extern "C" IOReturn nabu_gpu_rotate_blit_locked(
     gBlit.busy = false;
 
     if (waitSt != kIOReturnSuccess) {
+        NabuPerf::error(NabuPerf::stats.rotateError);
         // Keep job handles held until the fence is actually observed complete.
         gBlit.pendingFence = fence;
         gBlit.pendingSrcHandle = srcHandle;
@@ -724,6 +733,7 @@ extern "C" IOReturn nabu_gpu_rotate_blit_locked(
     uint64_t dtNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dtNs);
     const uint64_t dtUs = dtNs / 1000ULL;
+    if (NabuPerf::active()) NabuPerf::record(NabuPerf::Rotate, dtUs);
     if (outBlitUs) *outBlitUs = dtUs;
 
     if (!gBlit.loggedFirst) {
@@ -827,6 +837,7 @@ static void asyncBlitWaitThread(void *, wait_result_t)
             uint64_t dtNs = 0;
             absolutetime_to_nanoseconds(mach_absolute_time() - job.t0, &dtNs);
             dtUs = dtNs / 1000ULL;
+            if (NabuPerf::active()) NabuPerf::record(NabuPerf::Rotate, dtUs);
             if (!gBlit.loggedFirst) {
                 gBlit.loggedFirst = true;
                 IOLog("NabuGPU: A640 A2D HW rotate-blit ASYNC ACTIVE %ux%u(stride=%u)->%ux%u(stride=%u) rot=%u src=0x%llx(sh=%u) dst[%d]=0x%llx us=%llu fence=%u\n",
@@ -836,6 +847,7 @@ static void asyncBlitWaitThread(void *, wait_result_t)
                       (unsigned long long)dtUs, job.fence);
             }
         } else {
+            NabuPerf::error(NabuPerf::stats.rotateError);
             gBlit.pendingFence = job.fence;
             gBlit.pendingSrcHandle = job.srcHandle;
             gBlit.pendingDstHandle = job.dstHandle;
@@ -923,7 +935,9 @@ extern "C" IOReturn nabu_gpu_rotate_blit_async_locked(
     }
 
     // Drain all queued scheduler jobs onto the hardware ring before issuing CP_BLIT.
+    const uint64_t drainStart = NabuPerf::active() ? mach_absolute_time() : 0;
     const IOReturn drainSt = drainSchedulerQueuedLocked(submit, lock, completionEvent);
+    if (drainStart) NabuPerf::elapsed(NabuPerf::Drain, drainStart, mach_absolute_time());
     if (drainSt != kIOReturnSuccess) {
         return drainSt;
     }
@@ -940,7 +954,9 @@ extern "C" IOReturn nabu_gpu_rotate_blit_async_locked(
     }
 
     SrcSlot *srcSlot = nullptr;
+    const uint64_t mapStart = NabuPerf::active() ? mach_absolute_time() : 0;
     st = acquireSrcSlot(vm, output_bits, srcMem, &srcSlot);
+    if (mapStart) NabuPerf::elapsed(NabuPerf::Source, mapStart, mach_absolute_time());
     if (st != kIOReturnSuccess || !srcSlot) {
         return st ? st : kIOReturnNoResources;
     }

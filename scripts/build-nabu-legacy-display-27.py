@@ -755,7 +755,7 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
         ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
         ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
         probe_src, dpu_vblank_src, display_patch, DEVICE / 'package/NabuGopFence.h', cpufreq_src, ks_probe_src, DEVICE / 'package/AksDiagExport.h',
-        aes_probe_src, touch_src,
+        aes_probe_src, touch_src, DEVICE / "package/NabuPerf.h",
         ABI_PATH, AES_ABI_PATH, HID_ABI_PATH,
     ]
 

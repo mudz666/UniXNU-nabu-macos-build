@@ -10,6 +10,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include "NabuPerf.h"
 #include <kern/task.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
@@ -656,15 +657,16 @@ static bool anyCtlFlushPending() {
     return false;
 }
 
-static void waitCtlFlushClear() {
-    if (!anyCtlFlushPending()) return;
+static bool waitCtlFlushClear() {
+    if (!anyCtlFlushPending()) return true;
     // Wait up to one 120 Hz VBlank (~8.33 ms + margin) for hardware to latch the prior
     // CTL_FLUSH so we never overwrite SSPP_SRC0_ADDR while CTL_FLUSH is armed (which
     // would split dual-SSPP left/right halves across two different buffers on a VSYNC edge).
     for (unsigned i = 0; i < 190u; ++i) {
         IODelay(50);
-        if (!anyCtlFlushPending()) return;
+        if (!anyCtlFlushPending()) return true;
     }
+    return false;
 }
 
 static void writePipesAndFlush(uint32_t baseIova, bool useOrig) {
@@ -976,7 +978,7 @@ extern "C" int nabu_dpu5_flip_acquire(volatile void **outVa, uint64_t *outBytes)
     }
     if (!gFlip.ready || gFlip.faulted) return -1;
     const uint64_t curFrame = currentDpuFrameCount();
-    if (gFlip.flipCount > 0ull && curFrame != gFlip.lastCommitFrame) {
+    if (gFlip.flipCount > 0ull && curFrame != gFlip.lastCommitFrame && !anyCtlFlushPending()) {
         gFlip.latchedBuf = gFlip.front;
     }
     int back = (gFlip.front + 1) % static_cast<int>(kFlipBufCount);
@@ -999,13 +1001,24 @@ extern "C" bool nabu_dpu5_flip_commit(int bufIndex) {
     }
 
     // Ensure prior dual-SSPP CTL_FLUSH has cleanly latched at VSYNC before updating SSPP_SRC0_ADDR.
-    waitCtlFlushClear();
+    const uint64_t start = NabuPerf::active() ? mach_absolute_time() : 0;
+    const bool clear = waitCtlFlushClear();
+    if (start) NabuPerf::elapsed(NabuPerf::FlushWait, start, mach_absolute_time());
+    if (!clear) {
+        NabuPerf::error(NabuPerf::stats.flushTimeout);
+        return false; // Never replace the addresses of a still-pending dual-pipe flip.
+    }
 
     const uint64_t curFrame = currentDpuFrameCount();
-    if (gFlip.flipCount > 0ull && (curFrame != gFlip.lastCommitFrame || !anyCtlFlushPending())) {
+    if (gFlip.flipCount > 0ull) {
         gFlip.latchedBuf = gFlip.front;
     }
     writePipesAndFlush(gFlip.iova[bufIndex], false);
+    if (start) {
+        const uint64_t now = mach_absolute_time();
+        const uint64_t prev = __atomic_exchange_n(&NabuPerf::stats.lastCommit, now, __ATOMIC_RELAXED);
+        NabuPerf::elapsed(NabuPerf::CommitGap, prev, now);
+    }
     gFlip.front = bufIndex;
     gFlip.lastCommitFrame = curFrame;
     const uint64_t n = ++gFlip.flipCount;

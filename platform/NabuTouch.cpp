@@ -8,6 +8,7 @@
 // node /nabu-touch; nothing runs without the nabu-touch=1 boot argument.
 #ifdef NABU_TOUCH_SOURCE_API
 #include <IOKit/hid/IOHIDDevice.h>
+#include "../package/NabuPerf.h"
 #else
 #include "OriginalHidDeviceABI.h"
 #endif
@@ -862,6 +863,9 @@ class NabuTouchHid : public IOHIDDevice {
 #endif
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
+#ifdef NABU_TOUCH_SOURCE_API
+    if (result == kIOReturnSuccess && NabuPerf::active()) NabuPerf::touch(mach_absolute_time());
+#endif
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
     if (result != kIOReturnSuccess && reportLogCount < 4) {
       reportLogCount++;
@@ -884,6 +888,9 @@ class NabuTouchHid : public IOHIDDevice {
 #endif
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
+#ifdef NABU_TOUCH_SOURCE_API
+    if (result == kIOReturnSuccess && NabuPerf::active()) NabuPerf::touch(mach_absolute_time());
+#endif
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
     if (result != kIOReturnSuccess && reportLogCount < 4) {
       reportLogCount++;
@@ -958,6 +965,9 @@ class NabuTouchHid : public IOHIDDevice {
 #endif
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
+#ifdef NABU_TOUCH_SOURCE_API
+    if (result == kIOReturnSuccess && NabuPerf::active()) NabuPerf::touch(mach_absolute_time());
+#endif
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
     if (reportLogCount < 3) {
       reportLogCount++;
@@ -1196,6 +1206,9 @@ class NabuTouchHid : public IOHIDDevice {
 #endif
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
+#ifdef NABU_TOUCH_SOURCE_API
+    if (result == kIOReturnSuccess && NabuPerf::active()) NabuPerf::touch(mach_absolute_time());
+#endif
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
     if (reportLogCount == 0) {
       reportLogCount = 1;

@@ -30,17 +30,38 @@ public:
         return instance;
     }
 
-    bool init() {
-        if (!lock_) {
+    // The USB driver has its own early MMIO mappings. Serialize its entire
+    // command/status/data transaction with the other EE0 users as well.
+    class Transaction {
+        IOLock *lock_;
+    public:
+        Transaction() : lock_(NabuSpmi::shared().busLock()) {
+            if (lock_) IOLockLock(lock_);
+        }
+        ~Transaction() { if (lock_) IOLockUnlock(lock_); }
+        Transaction(const Transaction &) = delete;
+        Transaction &operator=(const Transaction &) = delete;
+        explicit operator bool() const { return lock_ != nullptr; }
+    };
+
+private:
+    IOLock *busLock() {
+        if (!__atomic_load_n(&lock_, __ATOMIC_ACQUIRE)) {
             IOLock *l = IOLockAlloc();
-            if (!l) return false;
+            if (!l) return nullptr;
             IOLock *expected = nullptr;
             if (!__atomic_compare_exchange_n(&lock_, &expected, l, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 IOLockFree(l);
             }
         }
+        return __atomic_load_n(&lock_, __ATOMIC_ACQUIRE);
+    }
+
+public:
+    bool init() {
+        if (!busLock()) return false;
         IOLockLock(lock_);
-        if (ready_) {
+        if (__atomic_load_n(&ready_, __ATOMIC_RELAXED)) {
             IOLockUnlock(lock_);
             return true;
         }
@@ -55,13 +76,13 @@ public:
         (void)mapWindow(cnfgMap_, cnfgVa_, kCnfgBase, kCnfgSize);
         uint32_t cnt = rd32(coreVa_, 0x0004u) & 0x7ffu;
         apidCount_ = (cnt > 0u && cnt <= kMaxApid) ? cnt : kMaxApid;
-        ready_ = true;
+        __atomic_store_n(&ready_, true, __ATOMIC_RELEASE);
         IOLockUnlock(lock_);
         return true;
     }
 
     uint16_t findApid(uint16_t ppid) {
-        if (!ready_ && !init()) return kInvalidApid;
+        if (!__atomic_load_n(&ready_, __ATOMIC_ACQUIRE) && !init()) return kInvalidApid;
         IOLockLock(lock_);
         const uint16_t found = findApidLocked(ppid);
         IOLockUnlock(lock_);
@@ -69,7 +90,7 @@ public:
     }
 
     bool isOwnedByEe0(uint16_t ppid) {
-        if (!ready_ && !init()) return false;
+        if (!__atomic_load_n(&ready_, __ATOMIC_ACQUIRE) && !init()) return false;
         IOLockLock(lock_);
         const uint16_t apid = findApidLocked(ppid);
         const bool owned = (apid != kInvalidApid) && isApidOwnedLocked(apid);
@@ -80,7 +101,7 @@ public:
     // Existing APID-based observer reads (used by NabuBattery / NabuButtons).
     bool read8(uint16_t apid, uint8_t reg, uint8_t *out) {
         if (!out || apid >= kMaxApid) return false;
-        if (!ready_ && !init()) return false;
+        if (!__atomic_load_n(&ready_, __ATOMIC_ACQUIRE) && !init()) return false;
         IOLockLock(lock_);
         uint32_t d0 = 0, d1 = 0;
         const bool ok = readChunkLocked(apid, reg, 1u, &d0, &d1);
@@ -91,7 +112,7 @@ public:
 
     bool read16(uint16_t apid, uint8_t reg, uint16_t *out) {
         if (!out || apid >= kMaxApid) return false;
-        if (!ready_ && !init()) return false;
+        if (!__atomic_load_n(&ready_, __ATOMIC_ACQUIRE) && !init()) return false;
         IOLockLock(lock_);
         uint32_t d0 = 0, d1 = 0;
         const bool ok = readChunkLocked(apid, reg, 2u, &d0, &d1);
@@ -107,7 +128,7 @@ public:
 
     bool readBulk(uint16_t ppid, uint8_t reg, uint8_t *buf, uint8_t len) {
         if (!buf || len == 0u || static_cast<uint32_t>(reg) + len > 0x100u) return false;
-        if (!ready_ && !init()) return false;
+        if (!__atomic_load_n(&ready_, __ATOMIC_ACQUIRE) && !init()) return false;
         IOLockLock(lock_);
         const uint16_t apid = findApidLocked(ppid);
         if (apid == kInvalidApid) {
@@ -138,7 +159,7 @@ public:
     }
 
     bool updateBits8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val) {
-        if (!ready_ && !init()) return false;
+        if (!__atomic_load_n(&ready_, __ATOMIC_ACQUIRE) && !init()) return false;
         IOLockLock(lock_);
         const uint16_t apid = findApidLocked(ppid);
         if (apid == kInvalidApid || !isApidOwnedLocked(apid)) {
@@ -164,7 +185,7 @@ public:
 
     bool writeBulk(uint16_t ppid, uint8_t reg, const uint8_t *buf, uint8_t len) {
         if (!buf || len == 0u || static_cast<uint32_t>(reg) + len > 0x100u) return false;
-        if (!ready_ && !init()) return false;
+        if (!__atomic_load_n(&ready_, __ATOMIC_ACQUIRE) && !init()) return false;
         IOLockLock(lock_);
         const uint16_t apid = findApidLocked(ppid);
         if (apid == kInvalidApid || !isApidOwnedLocked(apid)) {
