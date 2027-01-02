@@ -20,8 +20,10 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -42,6 +44,22 @@ extern "C" {
 #include "NabuWifiWlfw.h"
 
 extern "C" {
+
+bool nabu_modem_adt_lookup(const char *prop, const uint8_t **outPtr, uint32_t *outLen) {
+    if (!prop || !outPtr || !outLen) return false;
+    *outPtr = nullptr;
+    *outLen = 0;
+    IORegistryEntry *node = IORegistryEntry::fromPath("/nabu-wifi-fw", gIODTPlane);
+    if (!node) return false;
+    OSData *blob = OSDynamicCast(OSData, node->getProperty(prop));
+    const bool ok = blob && blob->getLength() > 0;
+    if (ok) {
+        *outPtr = static_cast<const uint8_t *>(blob->getBytesNoCopy());
+        *outLen = blob->getLength();
+    }
+    node->release();
+    return ok;
+}
 
 int nabu_modem_addon_ready(void);
 int nabu_modem_fw_open(const char *path, void **handle_out, uint64_t *size_out);

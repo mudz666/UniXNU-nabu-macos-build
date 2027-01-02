@@ -129,15 +129,15 @@ evidence = [{ kind = "source", reference = "gpu/hakios/nabu_transport.cpp", resu
 id = "network"
 status = "implemented"
 components = []
-paths = ["tools/test_nabu_protocols.cpp", "package/NabuBluetoothTransport.h", "package/NabuBluetoothBootRx.h", "package/WifiScanPolicy.h", "package/WifiNet.cpp", "dts/**"]
+paths = ["tools/test_nabu_protocols.cpp", "package/NabuBluetoothTransport.h", "package/NabuBluetoothBootRx.h", "package/WifiScanPolicy.h", "package/WifiNet.cpp", "package/NabuModemFw.c", "package/NabuModemPas.cpp", "scripts/inject-nabu-touch-adt.py", "dts/**"]
 inputs = ["The macOS board declares a WCN3990 node. Confirm the radio variant and firmware on the target."]
 configuration = ["The macOS modem archive includes WifiNet and WMI. Bluetooth transport helpers are not registered with the OS."]
 procedure = ["Check firmware startup, scan, association, DHCP, DNS and HTTPS on each band before testing Bluetooth coexistence."]
-findings = ["Defer off-channel scans while associating and for the first 15 seconds of a link even with an empty cache. Check allocation before scheduling cached completion. Host-only Bluetooth RX tests cover split HCI and diagnostic ACL traffic."]
+findings = ["Defer off-channel scans while associating and for the first 15 seconds of a link even with an empty cache. Check allocation before scheduling cached completion. Host-only Bluetooth RX tests cover split HCI and diagnostic ACL traffic.", "Added ADT /nabu-wifi-fw fallback in package/NabuModemFw.c and package/NabuModemPas.cpp (VFS /private/var/ngpu/fw/ remains primary) and --wifi-fw-dir injection with 16 MiB DarwinBoot ceiling in scripts/inject-nabu-touch-adt.py; proprietary firmware stays local and is never committed."]
 completion = ["Packets transmit and receive through a published OS network interface."]
 limits = ["The scan policy and HCI framing tests do not establish a connected macOS interface or Bluetooth pairing."]
 next_action = ["Verify 2.4 GHz and 5 GHz data traffic and wire the UART transport to the macOS controller service."]
-evidence = [{ kind = "source", reference = "package/WifiScanPolicy.h", result = "Defer off-channel scans while associating and for the first 15 seconds of a link even with an empty cache. Check allocation before scheduling cached completion. Host-only Bluetooth RX tests cover split HCI and diagnostic ACL traffic." }]
+evidence = [{ kind = "source", reference = "package/WifiScanPolicy.h", result = "Defer off-channel scans while associating and for the first 15 seconds of a link even with an empty cache. Check allocation before scheduling cached completion. Host-only Bluetooth RX tests cover split HCI and diagnostic ACL traffic." }, { kind = "source", reference = "package/NabuModemFw.c", result = "Falls back to /nabu-wifi-fw ADT properties (modem-mbn, wlanmdsp-mbn, board-2-bin, optional NV imgs) via nabu_modem_adt_lookup() when /private/var/ngpu/fw/ returns ENOENT/ENOTDIR; scripts/inject-nabu-touch-adt.py injects them locally under a 16 MiB limit. Pending CI and device verification." }]
 
 [[area]]
 id = "audio"

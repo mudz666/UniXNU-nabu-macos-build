@@ -10,10 +10,14 @@
 #include <sys/kauth.h>
 #include <sys/errno.h>
 #include <IOKit/IOLib.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 extern volatile int native_gpu_addon_stage __attribute__((weak_import));
+extern bool nabu_modem_adt_lookup(const char *prop, const uint8_t **outPtr, uint32_t *outLen)
+    __attribute__((weak_import));
 
 /* Kernel-only board boot arguments (overridden by explicit unixnu.toml args).
  * Keeps unixnu.toml well under DarwinBoot's 1000-byte CommandLine limit so
@@ -35,8 +39,22 @@ char PE_builtin_boot_args[] =
 
 struct nabu_modem_fw {
     vnode_t vp;
+    const uint8_t *adt_ptr;
     uint64_t size;
 };
+
+static const char *adt_prop_for_path(const char *path)
+{
+    if (!path) return NULL;
+    if (strcmp(path, "/private/var/ngpu/fw/modem.mbn") == 0) return "modem-mbn";
+    if (strcmp(path, "/private/var/ngpu/fw/wlanmdsp.mbn") == 0) return "wlanmdsp-mbn";
+    if (strcmp(path, "/private/var/ngpu/fw/board-2.bin") == 0) return "board-2-bin";
+    if (strcmp(path, "/private/var/ngpu/fw/modemst1.img") == 0) return "modemst1-img";
+    if (strcmp(path, "/private/var/ngpu/fw/modemst2.img") == 0) return "modemst2-img";
+    if (strcmp(path, "/private/var/ngpu/fw/fsg.img") == 0) return "fsg-img";
+    if (strcmp(path, "/private/var/ngpu/fw/fsc.img") == 0) return "fsc-img";
+    return NULL;
+}
 
 int nabu_modem_addon_ready(void)
 {
@@ -54,7 +72,25 @@ int nabu_modem_fw_open(const char *path, void **handle_out, uint64_t *size_out)
     vfs_context_t ctx = vfs_context_kernel();
     vnode_t vp = NULLVP;
     int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
-    if (error) return error;
+    if (error) {
+        if ((error == ENOENT || error == ENOTDIR) && &nabu_modem_adt_lookup) {
+            const char *prop = adt_prop_for_path(path);
+            const uint8_t *ptr = NULL;
+            uint32_t len = 0;
+            if (prop && nabu_modem_adt_lookup(prop, &ptr, &len) && ptr && len > 0) {
+                struct nabu_modem_fw *fw = IOMallocType(struct nabu_modem_fw);
+                if (!fw) return ENOMEM;
+                fw->vp = NULLVP;
+                fw->adt_ptr = ptr;
+                fw->size = (uint64_t)len;
+                *handle_out = fw;
+                *size_out = fw->size;
+                IOLog("NabuModem: loaded %s from ADT /nabu-wifi-fw/%s (%uB)\n", path, prop, len);
+                return 0;
+            }
+        }
+        return error;
+    }
 
     struct vnode_attr va;
     VATTR_INIT(&va);
@@ -74,6 +110,7 @@ int nabu_modem_fw_open(const char *path, void **handle_out, uint64_t *size_out)
         return ENOMEM;
     }
     fw->vp = vp;
+    fw->adt_ptr = NULL;
     fw->size = va.va_data_size;
     *handle_out = fw;
     *size_out = fw->size;
@@ -83,7 +120,14 @@ int nabu_modem_fw_open(const char *path, void **handle_out, uint64_t *size_out)
 int nabu_modem_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct nabu_modem_fw *fw = (struct nabu_modem_fw *)handle;
-    if (!fw || !fw->vp || (!to && length)) return EINVAL;
+    if (!fw || (!to && length)) return EINVAL;
+    if (fw->adt_ptr) {
+        if (!length) return 0;
+        if (offset > fw->size || length > fw->size - offset) return EIO;
+        memcpy(to, fw->adt_ptr + offset, length);
+        return 0;
+    }
+    if (!fw->vp) return EINVAL;
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;
     while (length) {

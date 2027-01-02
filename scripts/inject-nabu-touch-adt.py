@@ -146,10 +146,12 @@ def main():
     parser.add_argument('--invert-y', type=int, default=0)
     parser.add_argument('--product-name', type=str, default=None,
                         help='Update ONLY product-name and product-description inside /product node')
+    parser.add_argument('--wifi-fw-dir', type=Path, default=None,
+                        help='Directory containing modem.mbn, wlanmdsp.mbn, and board-2.bin to inject into /nabu-wifi-fw')
     args = parser.parse_args()
 
-    if args.fw is None and args.product_name is None:
-        raise SystemExit('Must specify --fw and/or --product-name')
+    if args.fw is None and args.product_name is None and args.wifi_fw_dir is None:
+        raise SystemExit('Must specify --fw, --product-name, and/or --wifi-fw-dir')
 
     adt_blob = args.adt.read_bytes()
     root, end = read_adt_node(adt_blob, 0)
@@ -217,7 +219,38 @@ def main():
         new_children = updated_children
         prod_info = f'product-name="{args.product_name}" '
 
+    wifi_info = ''
+    if args.wifi_fw_dir is not None:
+        wifi_dir = args.wifi_fw_dir
+        specs = (
+            ('modem.mbn', 'modem-mbn', True),
+            ('wlanmdsp.mbn', 'wlanmdsp-mbn', True),
+            ('board-2.bin', 'board-2-bin', False),
+        )
+        wifi_props = [make_prop('name', b'nabu-wifi-fw\0')]
+        parts_summary = []
+        for fname, prop, check_elf in specs:
+            fpath = wifi_dir / fname
+            if not fpath.is_file():
+                raise SystemExit(f'Missing Wi-Fi firmware file: {fpath}')
+            blob = fpath.read_bytes()
+            if not blob:
+                raise SystemExit(f'Empty Wi-Fi firmware file: {fpath}')
+            if check_elf and blob[:4] != b'\x7fELF':
+                raise SystemExit(f'Invalid ELF magic in {fpath}')
+            wifi_props.append(make_prop(prop, blob))
+            parts_summary.append(f'{fname}={len(blob)}B')
+        wifi_node = (wifi_props, [])
+        new_children = [c for c in new_children if node_name(c) != 'nabu-wifi-fw']
+        new_children.append(wifi_node)
+        wifi_info = 'wifi=(' + ','.join(parts_summary) + ') '
+
     new_blob = write_adt_node((root_props, new_children))
+
+    # DarwinBoot reads kernel.macho.adt with SIZE_16MB (16 MiB) ceiling.
+    k_max_adt = 16 * 1024 * 1024
+    if len(new_blob) > k_max_adt:
+        raise SystemExit(f'Resulting ADT size {len(new_blob)}B exceeds DarwinBoot 16 MiB limit ({k_max_adt}B)')
 
     # Round-trip self-check
     check_root, check_end = read_adt_node(new_blob, 0)
@@ -226,10 +259,12 @@ def main():
     names = [node_name(c) for c in check_root[1]]
     if args.fw is not None and 'nabu-touch' not in names:
         raise SystemExit('Injected /nabu-touch missing after round-trip')
+    if args.wifi_fw_dir is not None and 'nabu-wifi-fw' not in names:
+        raise SystemExit('Injected /nabu-wifi-fw missing after round-trip')
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(new_blob)
-    print(f'Updated {args.out}: {fw_info}{prod_info}adt={len(adt_blob)}B -> {len(new_blob)}B')
+    print(f'Updated {args.out}: {fw_info}{prod_info}{wifi_info}adt={len(adt_blob)}B -> {len(new_blob)}B')
 
 
 if __name__ == '__main__':
